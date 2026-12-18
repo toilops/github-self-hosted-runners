@@ -1,0 +1,68 @@
+# yaml-language-server: $schema=https://goreleaser.com/static/schema.json
+version: 2
+
+project_name: ghsr
+
+# Tests, go mod verify and go mod tidy -diff run in the workflows before this.
+
+builds:
+  - id: ghsr
+    main: ./cmd/ghsr
+    binary: ghsr
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X github.com/toilops/github-self-hosted-runners/internal/cli.Version={{ .Version }}
+    goos: [linux, darwin]
+    goarch: [amd64, arm64]
+    mod_timestamp: "{{ .CommitTimestamp }}"
+
+archives:
+  - id: ghsr
+    formats: [tar.gz]
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - LICENSE
+      - README.md
+      - examples/*
+
+checksum:
+  name_template: "{{ .ProjectName }}_{{ .Version }}_SHA256SUMS"
+  algorithm: sha256
+
+# Keyless cosign signature over the checksums file: Sigstore issues a
+# short-lived certificate for the release workflow's GitHub OIDC identity and
+# logs the signature in the public Rekor transparency log. Verifying it and
+# then the checksums covers every archive. See RELEASING.md.
+signs:
+  - id: cosign
+    artifacts: checksum
+    cmd: cosign
+    signature: "${artifact}.sigstore.json"
+    args:
+      - sign-blob
+      - "--bundle=${signature}"
+      - "${artifact}"
+      - "--yes"
+
+snapshot:
+  version_template: "{{ incpatch .Version }}-next"
+
+changelog:
+  sort: asc
+  use: github
+  filters:
+    exclude:
+      - "^ci:"
+      - "^docs:"
+      - "^test:"
+      - "^chore\\(deps\\)"
+      - "Merge pull request"
+
+release:
+  draft: false
+  prerelease: auto
+  footer: |
+    Verify the download first: see RELEASING.md, "Verifying a release".

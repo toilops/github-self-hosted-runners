@@ -1,0 +1,100 @@
+name: release
+
+# Pushing a tag like v0.1.0 tests the module, then GoReleaser builds the
+# binaries, writes a SHA256SUMS file, signs that file keyless with cosign (a
+# Sigstore certificate for this workflow's GitHub OIDC identity, logged in the
+# public Rekor transparency log), and publishes all of it as a GitHub release.
+# See RELEASING.md.
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: "test"
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - run: go mod verify
+      - run: go mod tidy -diff
+      - run: go vet ./...
+      - run: go test ./...
+
+  release:
+    name: "release"
+    needs: test
+    runs-on: ubuntu-latest
+    # Required reviewers on this environment approve each release before the
+    # job, its OIDC token and its write token exist. The environment only
+    # accepts v* tags. The signing identity cosign records is still
+    # .../release.yml@refs/tags/<tag>, so verification is unchanged.
+    environment: release
+    permissions:
+      contents: write      # create the release and upload assets
+      id-token: write      # OIDC token for cosign keyless signing (and attestations)
+      attestations: write  # build provenance (public repositories only)
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0   # GoReleaser needs the tags and history for the changelog
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false     # don't restore a cache other workflows can write into a signing job
+
+      # This job holds a write token and an OIDC token that Sigstore turns
+      # into a signing certificate, so it runs no third-party actions: the
+      # tools are downloaded from their GitHub releases and checked against
+      # SHA-256 values pinned here (see RELEASING.md, "Updating the tools").
+      - name: Install GoReleaser and cosign
+        env:
+          GORELEASER_VERSION: "2.20.6"
+          GORELEASER_SHA256: "73322553fcadde34cb79b8f889d97f08065d9eb33d54aa99a14500fd3c3def02"
+          COSIGN_VERSION: "3.1.6"
+          COSIGN_SHA256: "318a99ade4156a0c4113aa983b46c0a0830fa7896a096c63121ee47b610a94c6"
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/bin"
+          mkdir -p "$bin"
+          cd "$RUNNER_TEMP"
+          curl -fsSLo goreleaser.tar.gz "https://github.com/goreleaser/goreleaser/releases/download/v${GORELEASER_VERSION}/goreleaser_Linux_x86_64.tar.gz"
+          echo "${GORELEASER_SHA256}  goreleaser.tar.gz" | sha256sum -c -
+          tar -xzf goreleaser.tar.gz -C "$bin" goreleaser
+          curl -fsSLo "$bin/cosign" "https://github.com/sigstore/cosign/releases/download/v${COSIGN_VERSION}/cosign-linux-amd64"
+          echo "${COSIGN_SHA256}  $bin/cosign" | sha256sum -c -
+          chmod +x "$bin/cosign"
+          echo "$bin" >> "$GITHUB_PATH"
+
+      - run: go mod verify
+
+      - name: GoReleaser
+        run: goreleaser release --clean
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # SLSA build provenance, verifiable with `gh attestation verify`.
+      # GitHub only offers attestations on private repositories with
+      # Enterprise Cloud, so this runs once the repository is public; the
+      # cosign signature above covers private releases.
+      - name: Attest build provenance
+        if: ${{ !github.event.repository.private }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/*_SHA256SUMS

@@ -1,0 +1,21 @@
+# Targeting ghsr runners from a workflow.
+name: ci
+on: [pull_request]
+
+jobs:
+  test:
+    # Every ghsr runner has self-hosted, linux and its architecture, plus the
+    # labels from your config.
+    runs-on: [self-hosted, linux, myfood]
+    steps:
+      - uses: actions/checkout@v7
+      - run: make test
+
+  lint:
+    # Switchable: set the repository variable RUNS_ON to
+    # ["self-hosted","linux","myfood"]; delete it to fall back to
+    # GitHub-hosted runners with no code change.
+    runs-on: ${{ fromJSON(vars.RUNS_ON || '"ubuntu-latest"') }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: make lint

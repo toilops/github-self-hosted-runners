@@ -1,0 +1,454 @@
+package supervisor
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/toilops/github-self-hosted-runners/internal/config"
+	"github.com/toilops/github-self-hosted-runners/internal/docker"
+	"github.com/toilops/github-self-hosted-runners/internal/github"
+	"github.com/toilops/github-self-hosted-runners/internal/image"
+)
+
+type fakeGitHub struct {
+	mu          sync.Mutex
+	public      bool
+	groupPublic bool
+	jitErrs     []error // returned in order before succeeding
+	requests    []github.JITRequest
+	scopes      []string
+	deleted     []int64
+	nextID      int64
+	runners     []github.Runner
+	jitPrefix   string
+}
+
+func (f *fakeGitHub) GenerateJITConfig(_ context.Context, scope string, r github.JITRequest) (*github.JITRunner, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.requests = append(f.requests, r)
+	f.scopes = append(f.scopes, scope)
+	if len(f.jitErrs) > 0 {
+		err := f.jitErrs[0]
+		f.jitErrs = f.jitErrs[1:]
+		return nil, err
+	}
+	f.nextID++
+	return &github.JITRunner{ID: f.nextID, Name: r.Name, JITConfig: f.jitPrefix + "jit-" + r.Name}, nil
+}
+func (f *fakeGitHub) DeleteRunner(_ context.Context, _ string, id int64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.deleted = append(f.deleted, id)
+	return nil
+}
+func (f *fakeGitHub) ListRunners(context.Context, string) ([]github.Runner, error) {
+	return f.runners, nil
+}
+func (f *fakeGitHub) RunnerGroupByName(_ context.Context, _, name string) (*github.RunnerGroup, error) {
+	if name == "CI" {
+		return &github.RunnerGroup{ID: 7, Name: name}, nil
+	}
+	return &github.RunnerGroup{ID: 1, Name: name}, nil
+}
+func (f *fakeGitHub) RunnerGroupByID(_ context.Context, _ string, id int64) (*github.RunnerGroup, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return &github.RunnerGroup{ID: id, Name: "g", AllowsPublicRepositories: f.groupPublic}, nil
+}
+func (f *fakeGitHub) RepoIsPrivate(context.Context, string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return !f.public, nil
+}
+
+type fakeDocker struct {
+	mu      sync.Mutex
+	runs    []docker.RunSpec
+	codes   []int // exit codes in order; then block until ctx is done
+	managed []docker.Container
+	removed []string
+}
+
+func (d *fakeDocker) EnsureNetwork(context.Context, string, string) (docker.Network, error) {
+	return docker.Network{Subnet: "172.30.0.0/16", Gateway: "172.30.0.1"}, nil
+}
+func (d *fakeDocker) ListManaged(context.Context) ([]docker.Container, error) { return d.managed, nil }
+func (d *fakeDocker) RemoveForce(_ context.Context, name string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.removed = append(d.removed, name)
+}
+func (d *fakeDocker) Run(ctx context.Context, s docker.RunSpec, out io.Writer) (docker.Result, error) {
+	d.mu.Lock()
+	d.runs = append(d.runs, s)
+	code := -1
+	if len(d.codes) > 0 {
+		code, d.codes = d.codes[0], d.codes[1:]
+	}
+	d.mu.Unlock()
+	io.WriteString(out, "hello from "+s.Name+"\n")
+	if code >= 0 {
+		return docker.Result{ExitCode: code}, nil
+	}
+	<-ctx.Done()
+	return docker.Result{ExitCode: 143}, nil
+}
+func (d *fakeDocker) nRuns() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return len(d.runs)
+}
+
+type fakeImages struct {
+	mu        sync.Mutex
+	current   string
+	ensureErr error
+	latest    string
+	pruned    int
+}
+
+func (*fakeImages) Current() string { return "localhost/ghsr-runner:current" }
+func (f *fakeImages) Resolve(context.Context) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.current == "" {
+		return "", errors.New("runner image missing")
+	}
+	return "sha256:" + f.current, nil
+}
+func (f *fakeImages) CurrentVersion(context.Context) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.current, nil
+}
+func (f *fakeImages) Latest(context.Context, string) (image.Candidate, error) {
+	return image.Candidate{Version: f.latest}, nil
+}
+func (f *fakeImages) Ensure(_ context.Context, v string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.ensureErr != nil {
+		return false, f.ensureErr
+	}
+	built := f.current != v
+	f.current = v
+	return built, nil
+}
+func (f *fakeImages) Prune(context.Context) ([]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.pruned++
+	return []string{"old"}, nil
+}
+
+type fakeFirewall struct {
+	mu      sync.Mutex
+	holders []string
+	cleaned int
+	err     error
+}
+
+func (f *fakeFirewall) Secure(_ context.Context, holder, _, _, _ string, _ map[string]string) (string, func(), error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.err != nil {
+		return "", nil, f.err
+	}
+	f.holders = append(f.holders, holder)
+	return "container:" + holder, func() { f.mu.Lock(); f.cleaned++; f.mu.Unlock() }, nil
+}
+
+type syncWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (s *syncWriter) Write(b []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.w.Write(b)
+}
+
+func newSupervisor(t *testing.T, yaml string, gh *fakeGitHub, d *fakeDocker) (*Supervisor, *strings.Builder) {
+	t.Helper()
+	c, err := config.Parse([]byte("auth: {token: {env: X}}\nimage: {auto_update: off}\n" + yaml))
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := &strings.Builder{}
+	return &Supervisor{
+		Config:    c,
+		GitHubFor: func(config.Runner) GitHub { return gh },
+		Docker:    d,
+		Firewall:  &fakeFirewall{},
+		Images:    &fakeImages{current: "2.339.0"},
+		Arch:      "x64",
+		Owner:     "me",
+		Log:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+		JobOutput: &syncWriter{w: out},
+		Backoff:   time.Millisecond,
+	}, out
+}
+
+// runUntil runs the supervisor until cond holds (or a timeout), then stops it.
+func runUntil(t *testing.T, s *Supervisor, cond func() bool) error {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- s.Run(ctx) }()
+	deadline := time.After(5 * time.Second)
+	for !cond() {
+		select {
+		case err := <-done:
+			cancel()
+			return err
+		case <-deadline:
+			cancel()
+			t.Fatal("timed out")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	cancel()
+	return <-done
+}
+
+func TestJobsLoopAndCleanup(t *testing.T) {
+	gh := &fakeGitHub{}
+	// Job 1 succeeds (GitHub removes it), job 2 crashes, job 3 is stopped.
+	d := &fakeDocker{codes: []int{0, 1}}
+	s, out := newSupervisor(t, "runners: [{name: ui, repository: octo/ui, labels: [myfood, Linux], resources: {disk: 20g}}]", gh, d)
+	fw := s.Firewall.(*fakeFirewall)
+	if err := runUntil(t, s, func() bool { return d.nRuns() >= 3 }); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(gh.requests); got != 3 {
+		t.Fatalf("%d registrations", got)
+	}
+	r := gh.requests[0]
+	if strings.Join(r.Labels, ",") != "self-hosted,linux,x64,myfood" || r.RunnerGroupID != 1 || !strings.HasPrefix(r.Name, "ui-") {
+		t.Errorf("request %+v", r)
+	}
+	if gh.scopes[0] != "repos/octo/ui" {
+		t.Errorf("scope %s", gh.scopes[0])
+	}
+	names := map[string]bool{}
+	for _, r := range gh.requests {
+		names[r.Name] = true
+	}
+	if len(names) != 3 {
+		t.Error("runner names reused")
+	}
+	if fmt.Sprint(gh.deleted) != "[2 3]" {
+		t.Errorf("deleted %v", gh.deleted)
+	}
+	spec := d.runs[0]
+	if spec.Env["GHSR_JIT_CONFIG"] != "jit-"+gh.requests[0].Name || spec.Image != "sha256:2.339.0" || spec.Network != "container:ghsr-ui-1-net" {
+		t.Errorf("spec %+v", spec)
+	}
+	if spec.Labels[docker.LabelRunnerID] != "1" || spec.Labels[docker.LabelOwner] != "me" || spec.Labels[docker.LabelRole] != "job" || spec.Disk != "20g" || spec.MaxDuration != 6*time.Hour {
+		t.Errorf("spec %+v", spec)
+	}
+	// preflight + one holder per job, each cleaned up.
+	if len(fw.holders) != 4 || fw.holders[0] != "ghsr-ui-preflight" || fw.cleaned != 4 {
+		t.Errorf("holders %v cleaned %d", fw.holders, fw.cleaned)
+	}
+	if !strings.Contains(out.String(), "ghsr-ui-1 | hello from ghsr-ui-1") {
+		t.Errorf("output %q", out.String())
+	}
+}
+
+func TestFirewallFailsClosed(t *testing.T) {
+	gh := &fakeGitHub{}
+	d := &fakeDocker{}
+	s, _ := newSupervisor(t, "runners: [{name: ui, repository: octo/ui, labels: [x]}]", gh, d)
+	s.Firewall = &fakeFirewall{err: errors.New("no iptables")}
+	err := s.Run(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "network.firewall: false") {
+		t.Fatalf("err = %v", err)
+	}
+	if len(gh.requests) != 0 || len(d.runs) != 0 {
+		t.Error("ran a job without the firewall")
+	}
+}
+
+func TestFirewallOffStillRuns(t *testing.T) {
+	d := &fakeDocker{}
+	s, _ := newSupervisor(t, "network: {firewall: false}\nrunners: [{name: ui, repository: octo/ui, labels: [x]}]", &fakeGitHub{}, d)
+	s.Firewall = nil
+	if err := runUntil(t, s, func() bool { return d.nRuns() >= 1 }); err != nil {
+		t.Fatal(err)
+	}
+	if d.runs[0].Network != "ghsr-ui" {
+		t.Errorf("network %q", d.runs[0].Network)
+	}
+}
+
+func TestOrgRunnersUseGroupAndCount(t *testing.T) {
+	gh := &fakeGitHub{}
+	d := &fakeDocker{}
+	s, _ := newSupervisor(t, "runners: [{name: org, organization: octo, runner_group: CI, count: 3, labels: [x]}]", gh, d)
+	if err := runUntil(t, s, func() bool { return d.nRuns() == 3 }); err != nil {
+		t.Fatal(err)
+	}
+	names := map[string]bool{}
+	for _, r := range d.runs {
+		names[r.Name] = true
+	}
+	if len(names) != 3 {
+		t.Errorf("container names %v", names)
+	}
+	for i, r := range gh.requests {
+		if r.RunnerGroupID != 7 || gh.scopes[i] != "orgs/octo" {
+			t.Errorf("request %+v scope %s", r, gh.scopes[i])
+		}
+	}
+}
+
+func TestPublicRefused(t *testing.T) {
+	for name, tc := range map[string]struct {
+		gh   *fakeGitHub
+		yaml string
+	}{
+		"public repo":         {&fakeGitHub{public: true}, "runners: [{name: ui, repository: octo/ui, labels: [x]}]"},
+		"group allows public": {&fakeGitHub{groupPublic: true}, "runners: [{name: org, organization: octo, labels: [x]}]"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, _ := newSupervisor(t, tc.yaml, tc.gh, &fakeDocker{})
+			if err := s.Run(context.Background()); !errors.Is(err, ErrUnsafe) {
+				t.Fatalf("err = %v", err)
+			}
+			s.Config.Runners[0].AllowPublic = true
+			if _, err := s.prepare(context.Background(), s.Config.Runners[0]); err != nil {
+				t.Fatalf("allow_public: %v", err)
+			}
+		})
+	}
+}
+
+func TestPoolStopsWhenItBecomesPublic(t *testing.T) {
+	gh := &fakeGitHub{}
+	d := &fakeDocker{} // runners wait for jobs until cancelled
+	s, _ := newSupervisor(t, "runners: [{name: ui, repository: octo/ui, labels: [x]}]", gh, d)
+	s.RecheckEvery = 20 * time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- s.Run(ctx) }()
+	for d.nRuns() == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	gh.mu.Lock()
+	gh.public = true
+	gh.mu.Unlock()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("pool kept running after the repo went public")
+	}
+	if len(gh.deleted) != 1 {
+		t.Errorf("waiting runner not deregistered: %v", gh.deleted)
+	}
+}
+
+func TestLeftovers(t *testing.T) {
+	d := &fakeDocker{managed: []docker.Container{
+		{Name: "ghsr-ui-1", Labels: map[string]string{docker.LabelOwner: "me", docker.LabelRunner: "ui"}},
+		{Name: "ghsr-other-1", Labels: map[string]string{docker.LabelOwner: "them", docker.LabelRunner: "other"}},
+	}}
+	s, _ := newSupervisor(t, "runners: [{name: ui, repository: octo/ui, labels: [x]}]", &fakeGitHub{}, d)
+	if err := s.cleanLeftovers(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprint(d.removed) != "[ghsr-ui-1]" {
+		t.Errorf("removed %v", d.removed)
+	}
+	d.managed = []docker.Container{{Name: "ghsr-ui-1", Labels: map[string]string{docker.LabelOwner: "them", docker.LabelRunner: "ui"}}}
+	if err := s.cleanLeftovers(context.Background()); err == nil || !strings.Contains(err.Error(), "another ghsr instance") {
+		t.Errorf("err = %v", err)
+	}
+}
+
+func TestStartupBuildFailureKeepsCurrentImage(t *testing.T) {
+	d := &fakeDocker{}
+	s, _ := newSupervisor(t, "runners: [{name: ui, repository: octo/ui, labels: [x]}]", &fakeGitHub{}, d)
+	s.Images = &fakeImages{current: "2.339.0", ensureErr: errors.New("apt mirror down")}
+	s.Version = "2.340.0"
+	if err := runUntil(t, s, func() bool { return d.nRuns() >= 1 }); err != nil {
+		t.Fatalf("should run on the current image: %v", err)
+	}
+	s.Images = &fakeImages{ensureErr: errors.New("apt mirror down")}
+	if err := s.Run(context.Background()); err == nil {
+		t.Error("no image at all, but started")
+	}
+}
+
+func TestAutoUpdatePrunes(t *testing.T) {
+	s, _ := newSupervisor(t, "runners: [{name: ui, repository: octo/ui, labels: [x]}]", &fakeGitHub{}, &fakeDocker{})
+	imgs := &fakeImages{current: "2.339.0", latest: "2.340.0"}
+	s.Images = imgs
+	if err := s.updateOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if imgs.current != "2.340.0" || imgs.pruned != 1 {
+		t.Errorf("%+v", imgs)
+	}
+}
+
+func TestRemoveOrphans(t *testing.T) {
+	gh := &fakeGitHub{runners: []github.Runner{
+		{ID: 1, Name: "ui-0a1b2c3d", Status: "offline"},
+		{ID: 2, Name: "ui-0a1b2c3e", Status: "online"},
+		{ID: 3, Name: "someone-else", Status: "offline"},
+		{ID: 4, Name: "ui-extra-0a1b2c3d", Status: "offline"},
+	}}
+	s, _ := newSupervisor(t, "runners: [{name: ui, repository: octo/ui, labels: [x]}]", gh, &fakeDocker{})
+	s.removeOrphans(context.Background(), &pool{runner: s.Config.Runners[0], gh: gh})
+	if fmt.Sprint(gh.deleted) != "[1]" {
+		t.Errorf("deleted %v", gh.deleted)
+	}
+}
+
+func TestRegisterRetries(t *testing.T) {
+	gh := &fakeGitHub{jitErrs: []error{&github.APIError{Status: 502}, &github.APIError{Status: 502}}}
+	s, _ := newSupervisor(t, "runners: [{name: ui, repository: octo/ui, labels: [x]}]", gh, &fakeDocker{})
+	p := &pool{runner: s.Config.Runners[0], gh: gh, groupID: 1}
+	reg, err := s.register(context.Background(), p)
+	if err != nil || reg == nil {
+		t.Fatalf("register: %v", err)
+	}
+	if len(gh.requests) != 3 || gh.requests[0].Name == gh.requests[1].Name {
+		t.Errorf("want 3 attempts with fresh names: %+v", gh.requests)
+	}
+
+	gh = &fakeGitHub{jitErrs: []error{&github.APIError{Status: 403, Message: "Resource not accessible by integration"}}}
+	p.gh = gh
+	_, err = s.register(context.Background(), p)
+	if err == nil || len(gh.requests) != 1 || !strings.Contains(err.Error(), "Administration") {
+		t.Errorf("403 should fail fast with a hint: %v (%d attempts)", err, len(gh.requests))
+	}
+
+	gh = &fakeGitHub{jitErrs: []error{&github.APIError{Status: 403, Message: "secondary rate limit", RetryAfter: time.Minute}}}
+	p.gh = gh
+	_, err = s.register(context.Background(), p)
+	if d, ok := github.RateLimited(err); !ok || d != time.Minute || strings.Contains(err.Error(), "Administration") {
+		t.Errorf("rate limit: %v %v %v", d, ok, err)
+	}
+}
+
+func TestLabels(t *testing.T) {
+	got := Labels("arm64", []string{"gpu", "self-hosted", "GPU", ""})
+	if strings.Join(got, ",") != "self-hosted,linux,arm64,gpu" {
+		t.Errorf("%v", got)
+	}
+}

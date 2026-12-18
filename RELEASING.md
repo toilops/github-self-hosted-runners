@@ -1,0 +1,108 @@
+# Releasing
+
+Releases are cut by pushing a version tag. `.github/workflows/release.yml`
+then:
+
+1. runs `go mod verify`, `go mod tidy -diff`, `go vet` and `go test`;
+2. waits for a reviewer to approve the `release` environment;
+3. runs [GoReleaser](https://goreleaser.com) (`.goreleaser.yaml`), which
+   - builds `ghsr` for linux and darwin (amd64 and arm64) and packs
+     each into `ghsr_<version>_<os>_<arch>.tar.gz`;
+   - writes `ghsr_<version>_SHA256SUMS`;
+   - signs that file with [cosign](https://docs.sigstore.dev/) keyless
+     signing: Sigstore issues a short-lived certificate for this workflow's
+     GitHub OIDC identity, and the signature is recorded in the public Rekor
+     transparency log. The bundle is
+     `ghsr_<version>_SHA256SUMS.sigstore.json`;
+   - publishes the GitHub release with the archives, checksums, bundle and a
+     changelog;
+4. adds a SLSA build provenance attestation for the archives and checksums
+   (public repositories only; GitHub needs Enterprise Cloud for attestations
+   on private ones, so the step is skipped while the repository is private).
+
+No signing keys are stored anywhere: the signature proves the file came from
+`release.yml` running on a tag of this repository.
+
+## Cutting a release
+
+1. Tag a commit on `main` and push the tag:
+
+   ```sh
+   git switch main && git pull
+   git tag -s v0.1.0 -m "v0.1.0"    # -a if you don't sign tags
+   git push origin v0.1.0
+   ```
+
+2. Approve the run: the release job waits on the `release` environment.
+   Check that the tag and commit are the ones you meant, then *Review
+   deployments → Approve*. Nothing is built, signed or published before that.
+3. Watch the release workflow. Tags with a pre-release suffix
+   (`v0.2.0-rc.1`) become GitHub pre-releases.
+
+To redo a release whose run failed before anything was published, delete the
+tag (locally and on GitHub) and push it again, or tag the next patch version.
+
+### Repository settings
+
+Set these up **before the next tag**. If the `release` environment doesn't
+exist when a release runs, GitHub creates it with no protection rules and
+the job runs without waiting for anyone.
+
+The `release` environment (Settings → Environments → `release`):
+
+- **Required reviewers:** the maintainers who may approve releases, with
+  *Prevent self-review* off if you are the only one.
+- **Deployment branches and tags:** *Selected branches and tags*, with one
+  tag rule `v*` and no branch rules, so only release tags can enter it.
+- **Allow administrators to bypass:** off.
+
+Required alongside it:
+
+- **A tag ruleset for `v*`** that only maintainers can create, and that
+  blocks updates and deletions, so a release tag can't be moved after the
+  fact. This is the control the signature really rests on: the
+  `environment:` line lives in the `release.yml` of the tagged commit, so
+  anyone who can push a `v*` tag could tag a commit without it, and the
+  signature would still verify as `release.yml@refs/tags/<tag>`.
+
+Also recommended: **Immutable releases** (Settings → General → Releases), so
+published assets can't be replaced.
+
+## Updating the tools
+
+The release job holds a write token and the OIDC token that signs, so it
+runs no third-party actions. GoReleaser and cosign are downloaded from their
+GitHub releases and checked against SHA-256 values pinned in
+`.github/workflows/release.yml` (GoReleaser also in `ci.yml`). Dependabot
+doesn't update these. To bump one:
+
+1. Take the new version's checksum from its release's checksums file
+   (`checksums.txt` for GoReleaser, `cosign_checksums.txt` for cosign), and
+   check it against the release asset's SHA-256 digest on GitHub.
+2. Change the version and `*_SHA256` values in the workflows in one pull
+   request. CI's `release config` job exercises the GoReleaser pin.
+
+## Verifying a release
+
+Download the archive for your platform, the checksums file and its signature
+bundle from the release page, then:
+
+```sh
+V=0.1.0
+cosign verify-blob \
+  --bundle "ghsr_${V}_SHA256SUMS.sigstore.json" \
+  --certificate-identity "https://github.com/toilops/github-self-hosted-runners/.github/workflows/release.yml@refs/tags/v${V}" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  "ghsr_${V}_SHA256SUMS"
+
+sha256sum --ignore-missing -c "ghsr_${V}_SHA256SUMS"
+```
+
+`Verified OK` and `ghsr_<version>_<os>_<arch>.tar.gz: OK` mean the archive
+is exactly what the release workflow built from that tag. On macOS use
+`shasum -a 256 --ignore-missing -c`. Once the repository is public,
+`gh attestation verify ghsr_${V}_linux_amd64.tar.gz --repo toilops/github-self-hosted-runners`
+also checks its provenance.
+
+While the repository is private, download the assets with an authenticated
+client, for example `gh release download v${V} --repo toilops/github-self-hosted-runners`.
