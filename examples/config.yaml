@@ -1,0 +1,48 @@
+# Every ghsr setting, with its default. Copy to ~/.config/ghsr/config.yaml
+# (or /etc/ghsr/config.yaml for a system service) and trim what you don't need.
+
+# GitHub REST API. Change only for GitHub Enterprise Server.
+api_url: https://api.github.com
+
+auth:
+  # A GitHub App (recommended). Permissions:
+  #   repository runners:   Repository > Administration: Read and write
+  #   organization runners: Organization > Self-hosted runners: Read and write
+  github_app:
+    app_id: 123456
+    installation_id: 7890123          # from the App's installation URL
+    private_key_file: app.pem         # relative to this file; chmod 600
+  # ...or a fine-grained personal access token with the same permission:
+  # token:
+  #   file: token                     # chmod 600
+  #   env: GHSR_TOKEN                 # or read it from the environment
+
+image:
+  name: ghsr/runner                   # local image repository
+  auto_update: daily                  # off | daily | weekly
+  # runner_version: 2.339.1           # pin a version (turns auto_update off)
+  # extra: node.Dockerfile            # your own layers; see examples/node.Dockerfile
+
+network:
+  firewall: true                      # Linux only; see README, "Network"
+  allow_dns: []                       # e.g. [192.168.1.1] if this host resolves through the LAN
+
+runners:
+  # A repository runner pool.
+  - name: myfood-ui                   # lower case; names containers, networks and runners
+    repository: BondAnthony/myfood-ui
+    labels: [myfood]                  # self-hosted, linux and x64/arm64 are always added
+    count: 2                          # runners waiting for jobs at once
+    resources:
+      cpus: 2
+      memory: 4g
+      tmp_size: 2g
+      pids_limit: 2048
+    # allow_public: false             # refuse public repositories (fork PRs could run code here)
+
+  # An organization runner pool, in a runner group.
+  - name: toilops
+    organization: toilops
+    runner_group: Default
+    labels: [toilops]
+    # installation_id: 1234567        # if the App is installed on this org separately

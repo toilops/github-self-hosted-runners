@@ -1,0 +1,102 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - macos-15        # arm64; ghsr supports macOS hosts (Docker Desktop, OrbStack, Colima)
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - run: go mod verify
+      - run: go mod tidy -diff
+      - run: go vet ./...
+      - run: go vet -tags e2e ./...
+      - run: go test -race ./...
+      - run: go build ./cmd/ghsr
+
+  # Real Docker, real job containers, real iptables: builds the embedded
+  # Dockerfile on a stand-in base image whose run.sh reports what a job can
+  # see (uid, capabilities, sudo, leftovers from the last job, whether the
+  # LAN and cloud metadata are reachable), and checks graceful stop.
+  e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - run: go test -c -tags e2e -o supervisor.e2e ./internal/supervisor/
+      - name: Run as root (for the firewall)
+        working-directory: internal/supervisor
+        run: sudo ../../supervisor.e2e -test.v -test.run TestE2E
+
+  # Builds the real image from ghcr.io/actions/actions-runner, as `ghsr up`
+  # does on a user's machine, so a broken Dockerfile or base bump fails here.
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - run: go build -o ghsr ./cmd/ghsr
+      - name: ghsr image build
+        env:
+          GHSR_CONFIG: ${{ runner.temp }}/ghsr.yaml
+        run: |
+          ./ghsr config init --repo octo/example --token-env UNUSED
+          ./ghsr image build
+          ./ghsr status
+          docker run --rm --entrypoint sh ghsr/runner:current -c 'id; ! command -v sudo; test "$(stat -c %a /home/runner)" = 750; ./config.sh --version'
+
+  goreleaser-snapshot:
+    name: "release config"
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      # Same pinned, checksum-verified binary as the release job (no action),
+      # so a bad pin fails here before it fails a tag.
+      - name: Install GoReleaser
+        env:
+          GORELEASER_VERSION: "2.20.6"
+          GORELEASER_SHA256: "73322553fcadde34cb79b8f889d97f08065d9eb33d54aa99a14500fd3c3def02"
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/bin"
+          mkdir -p "$bin"
+          cd "$RUNNER_TEMP"
+          curl -fsSLo goreleaser.tar.gz "https://github.com/goreleaser/goreleaser/releases/download/v${GORELEASER_VERSION}/goreleaser_Linux_x86_64.tar.gz"
+          echo "${GORELEASER_SHA256}  goreleaser.tar.gz" | sha256sum -c -
+          tar -xzf goreleaser.tar.gz -C "$bin" goreleaser
+          echo "$bin" >> "$GITHUB_PATH"
+      - run: goreleaser check
+      - run: goreleaser release --snapshot --clean --skip=publish,sign

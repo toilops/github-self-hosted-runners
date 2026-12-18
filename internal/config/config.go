@@ -1,0 +1,344 @@
+// Package config loads and validates ghsr's YAML configuration.
+package config
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+
+	"go.yaml.in/yaml/v3"
+)
+
+// Defaults.
+const (
+	DefaultAPIURL     = "https://api.github.com"
+	DefaultImageName  = "ghsr/runner"
+	DefaultCPUs       = "2"
+	DefaultMemory     = "4g"
+	DefaultTmpSize    = "2g"
+	DefaultPidsLimit  = 2048
+	DefaultAutoUpdate = "daily"
+)
+
+// Config is the whole configuration file.
+type Config struct {
+	// APIURL is the GitHub REST API base URL. Default https://api.github.com.
+	APIURL  string   `yaml:"api_url"`
+	Auth    Auth     `yaml:"auth"`
+	Image   Image    `yaml:"image"`
+	Network Network  `yaml:"network"`
+	Runners []Runner `yaml:"runners"`
+
+	// Dir is the directory the file was loaded from; relative paths in the
+	// file resolve against it.
+	Dir string `yaml:"-"`
+}
+
+// Auth is how ghsr talks to GitHub. Exactly one of GitHubApp or Token.
+type Auth struct {
+	GitHubApp *AppAuth   `yaml:"github_app"`
+	Token     *TokenAuth `yaml:"token"`
+}
+
+// AppAuth is a GitHub App with Administration (repo) or Self-hosted runners
+// (org) read and write permission.
+type AppAuth struct {
+	AppID          int64  `yaml:"app_id"`
+	InstallationID int64  `yaml:"installation_id"`
+	PrivateKeyFile string `yaml:"private_key_file"`
+}
+
+// TokenAuth is a personal access token, read from a file or an environment
+// variable.
+type TokenAuth struct {
+	File string `yaml:"file"`
+	Env  string `yaml:"env"`
+}
+
+// Image controls the runner image ghsr builds locally.
+type Image struct {
+	// Name is the local image repository. Default ghsr/runner.
+	Name string `yaml:"name"`
+	// AutoUpdate is off, daily or weekly: how often `ghsr up` checks for a
+	// new actions/runner release and rebuilds. Default daily.
+	AutoUpdate string `yaml:"auto_update"`
+	// RunnerVersion pins the actions/runner version (e.g. 2.339.0) and turns
+	// off automatic updates.
+	RunnerVersion string `yaml:"runner_version"`
+	// Extra is an optional Dockerfile built on top of the ghsr base image.
+	// It must start with `ARG GHSR_BASE` and `FROM ${GHSR_BASE}`. Its
+	// directory is the build context.
+	Extra string `yaml:"extra"`
+}
+
+// Network controls job egress.
+type Network struct {
+	// Firewall blocks job containers from private ranges, link-local
+	// (cloud metadata) and the host. Linux only. Default true.
+	Firewall *bool `yaml:"firewall"`
+	// AllowDNS lists LAN DNS resolvers jobs may reach on port 53.
+	AllowDNS []string `yaml:"allow_dns"`
+}
+
+// FirewallEnabled reports whether the egress firewall is on.
+func (n Network) FirewallEnabled() bool { return n.Firewall == nil || *n.Firewall }
+
+// Runner is one pool of identical runners for a repository or organization.
+type Runner struct {
+	Name         string `yaml:"name"`
+	Repository   string `yaml:"repository"`
+	Organization string `yaml:"organization"`
+	// RunnerGroup is an organization runner group name. Default "Default".
+	RunnerGroup string   `yaml:"runner_group"`
+	Labels      []string `yaml:"labels"`
+	// Count is how many runners to keep waiting for jobs. Default 1.
+	Count int `yaml:"count"`
+	// InstallationID overrides auth.github_app.installation_id, for when
+	// the App is installed on more than one account.
+	InstallationID int64     `yaml:"installation_id"`
+	Resources      Resources `yaml:"resources"`
+	// AllowPublic lets a runner serve a public repository. Anyone who can
+	// open a pull request could then run code on this machine.
+	AllowPublic bool `yaml:"allow_public"`
+}
+
+// Resources are per-container limits.
+type Resources struct {
+	CPUs      string `yaml:"cpus"`
+	Memory    string `yaml:"memory"`
+	TmpSize   string `yaml:"tmp_size"`
+	PidsLimit int    `yaml:"pids_limit"`
+}
+
+// Scope is where a runner registers: "repos/owner/name" or "orgs/name".
+func (r Runner) Scope() string {
+	if r.Organization != "" {
+		return "orgs/" + r.Organization
+	}
+	return "repos/" + r.Repository
+}
+
+// PermissionHint says which permission the credential needs for a runner.
+func (r Runner) PermissionHint() string {
+	if r.Organization != "" {
+		return fmt.Sprintf(" (the credential needs organization permission \"Self-hosted runners: read and write\" on %s)", r.Organization)
+	}
+	return fmt.Sprintf(" (the credential needs repository permission \"Administration: read and write\" on %s)", r.Repository)
+}
+
+// DefaultPath is $GHSR_CONFIG, or $XDG_CONFIG_HOME/ghsr/config.yaml, or
+// ~/.config/ghsr/config.yaml (on macOS too, to match other CLIs).
+func DefaultPath() string {
+	if p := os.Getenv("GHSR_CONFIG"); p != "" {
+		return p
+	}
+	if d := os.Getenv("XDG_CONFIG_HOME"); d != "" {
+		return filepath.Join(d, "ghsr", "config.yaml")
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "config.yaml"
+	}
+	return filepath.Join(home, ".config", "ghsr", "config.yaml")
+}
+
+// Load reads, defaults and validates a config file.
+func Load(path string) (*Config, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	c, err := Parse(data)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	c.Dir = filepath.Dir(abs)
+	return c, nil
+}
+
+// Parse decodes, defaults and validates config bytes. Unknown keys are
+// errors, so a typo doesn't silently fall back to a default.
+func Parse(data []byte) (*Config, error) {
+	var c Config
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(&c); err != nil {
+		return nil, err
+	}
+	c.applyDefaults()
+	if err := c.Validate(); err != nil {
+		return nil, err
+	}
+	return &c, nil
+}
+
+func (c *Config) applyDefaults() {
+	if c.APIURL == "" {
+		c.APIURL = DefaultAPIURL
+	}
+	c.APIURL = strings.TrimRight(c.APIURL, "/")
+	if c.Image.Name == "" {
+		c.Image.Name = DefaultImageName
+	}
+	if c.Image.AutoUpdate == "" {
+		c.Image.AutoUpdate = DefaultAutoUpdate
+	}
+	if c.Image.RunnerVersion != "" {
+		c.Image.AutoUpdate = "off"
+	}
+	for i := range c.Runners {
+		r := &c.Runners[i]
+		if r.Count == 0 {
+			r.Count = 1
+		}
+		if r.Organization != "" && r.RunnerGroup == "" {
+			r.RunnerGroup = "Default"
+		}
+		if r.Resources.CPUs == "" {
+			r.Resources.CPUs = DefaultCPUs
+		}
+		if r.Resources.Memory == "" {
+			r.Resources.Memory = DefaultMemory
+		}
+		if r.Resources.TmpSize == "" {
+			r.Resources.TmpSize = DefaultTmpSize
+		}
+		if r.Resources.PidsLimit == 0 {
+			r.Resources.PidsLimit = DefaultPidsLimit
+		}
+	}
+}
+
+var (
+	nameRE    = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]{0,39}$`)
+	ownerRE   = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$`)
+	repoRE    = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9_.-]{1,100}$`)
+	labelRE   = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,100}$`)
+	versionRE = regexp.MustCompile(`^\d+\.\d+\.\d+$`)
+	sizeRE    = regexp.MustCompile(`^\d+[bkmgBKMG]?$`)
+	cpusRE    = regexp.MustCompile(`^\d+(\.\d+)?$`)
+)
+
+// Validate checks the whole config and reports every problem at once.
+func (c *Config) Validate() error {
+	var errs []error
+	bad := func(format string, args ...any) { errs = append(errs, fmt.Errorf(format, args...)) }
+
+	if !strings.HasPrefix(c.APIURL, "https://") {
+		bad("api_url must be an https:// URL")
+	}
+
+	switch a := c.Auth; {
+	case a.GitHubApp != nil && a.Token != nil:
+		bad("auth: set github_app or token, not both")
+	case a.GitHubApp != nil:
+		if a.GitHubApp.AppID <= 0 {
+			bad("auth.github_app.app_id is required")
+		}
+		if a.GitHubApp.PrivateKeyFile == "" {
+			bad("auth.github_app.private_key_file is required")
+		}
+	case a.Token != nil:
+		if (a.Token.File == "") == (a.Token.Env == "") {
+			bad("auth.token: set exactly one of file or env")
+		}
+	default:
+		bad("auth: set github_app (recommended) or token")
+	}
+
+	switch c.Image.AutoUpdate {
+	case "off", "daily", "weekly":
+	default:
+		bad("image.auto_update must be off, daily or weekly")
+	}
+	if v := c.Image.RunnerVersion; v != "" && !versionRE.MatchString(strings.TrimPrefix(v, "v")) {
+		bad("image.runner_version must look like 2.339.0")
+	}
+	c.Image.RunnerVersion = strings.TrimPrefix(c.Image.RunnerVersion, "v")
+
+	for _, d := range c.Network.AllowDNS {
+		if !regexp.MustCompile(`^\d{1,3}(\.\d{1,3}){3}$`).MatchString(d) {
+			bad("network.allow_dns: %q is not an IPv4 address", d)
+		}
+	}
+
+	if len(c.Runners) == 0 {
+		bad("runners: add at least one runner")
+	}
+	seen := map[string]bool{}
+	for i, r := range c.Runners {
+		where := fmt.Sprintf("runners[%d]", i)
+		if r.Name != "" {
+			where = fmt.Sprintf("runner %q", r.Name)
+		}
+		if !nameRE.MatchString(r.Name) {
+			bad("%s: name must be lower case letters, digits, '-', '_' or '.' (max 40)", where)
+		}
+		if seen[r.Name] {
+			bad("%s: duplicate name", where)
+		}
+		seen[r.Name] = true
+		switch {
+		case r.Repository != "" && r.Organization != "":
+			bad("%s: set repository or organization, not both", where)
+		case r.Repository != "":
+			if !repoRE.MatchString(r.Repository) {
+				bad("%s: repository must look like owner/name", where)
+			}
+			if r.RunnerGroup != "" {
+				bad("%s: runner_group only applies to organization runners", where)
+			}
+		case r.Organization != "":
+			if !ownerRE.MatchString(r.Organization) {
+				bad("%s: organization is not a valid GitHub name", where)
+			}
+		default:
+			bad("%s: set repository or organization", where)
+		}
+		for _, l := range r.Labels {
+			if !labelRE.MatchString(l) {
+				bad("%s: label %q has characters GitHub doesn't allow", where, l)
+			}
+		}
+		if r.Count < 1 || r.Count > 32 {
+			bad("%s: count must be between 1 and 32", where)
+		}
+		if r.InstallationID != 0 && c.Auth.GitHubApp == nil {
+			bad("%s: installation_id needs auth.github_app", where)
+		}
+		if c.Auth.GitHubApp != nil && c.Auth.GitHubApp.InstallationID == 0 && r.InstallationID == 0 {
+			bad("%s: set auth.github_app.installation_id or the runner's installation_id", where)
+		}
+		if !cpusRE.MatchString(r.Resources.CPUs) {
+			bad("%s: resources.cpus must be a number", where)
+		}
+		if !sizeRE.MatchString(r.Resources.Memory) || !sizeRE.MatchString(r.Resources.TmpSize) {
+			bad("%s: resources.memory and tmp_size must look like 4g or 512m", where)
+		}
+		if r.Resources.PidsLimit < 64 {
+			bad("%s: resources.pids_limit must be at least 64", where)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// Path resolves a path from the config file against its directory.
+func (c *Config) Path(p string) string {
+	if p == "" || filepath.IsAbs(p) {
+		return p
+	}
+	if strings.HasPrefix(p, "~/") {
+		if home, err := os.UserHomeDir(); err == nil {
+			return filepath.Join(home, p[2:])
+		}
+	}
+	return filepath.Join(c.Dir, p)
+}

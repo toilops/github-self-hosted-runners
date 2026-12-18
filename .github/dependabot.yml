@@ -1,0 +1,29 @@
+version: 2
+updates:
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: "chore(deps)"
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns:
+          - "*"
+    commit-message:
+      prefix: "chore(deps)"
+
+  # The runner base image ghsr ships with (internal/image/assets/Dockerfile).
+  # Users' machines check for new runner releases themselves (auto_update);
+  # this keeps the default in each ghsr release current.
+  - package-ecosystem: docker
+    directory: /internal/image/assets
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: "image"
