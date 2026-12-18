@@ -3,14 +3,18 @@ package cli
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"runtime"
 	"runtime/debug"
 	"strconv"
+	"syscall"
 	"text/tabwriter"
 	"time"
 
@@ -32,6 +36,10 @@ const (
 	ExitError = 1
 	ExitUsage = 2
 )
+
+// publicAPI is where actions/runner releases are checked, whatever api_url
+// says (GitHub Enterprise Server hosts still run github.com's runner).
+const publicAPI = "https://api.github.com"
 
 type usageError struct{ error }
 
@@ -62,6 +70,9 @@ func Execute(ctx context.Context) int {
 }
 
 func (a *app) root() *cobra.Command {
+	if a.docker == nil {
+		a.docker = docker.New()
+	}
 	root := &cobra.Command{
 		Use:   "ghsr",
 		Short: "Hardened, ephemeral GitHub Actions runners in Docker",
@@ -71,6 +82,7 @@ machine, running as an unprivileged user with no access to your LAN.
 
 Get started:
   ghsr config init          write a starter config file
+  ghsr config check         check the config, GitHub access and Docker
   ghsr up                   build the image and start serving jobs`,
 		SilenceUsage:  true,
 		SilenceErrors: true,
@@ -95,15 +107,20 @@ func (a *app) logger() *slog.Logger {
 func (a *app) loadConfig() (*config.Config, error) {
 	c, err := config.Load(a.configPath)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("no config at %s; run `ghsr config init` to create one", a.configPath)
+		hint := "run `ghsr config init` to create one"
+		if os.Geteuid() == 0 && os.Getenv("SUDO_USER") != "" {
+			hint = "ghsr doesn't need sudo: run it as yourself (in the docker group), or pass -c <file>"
+		}
+		return nil, fmt.Errorf("no config at %s; %s", a.configPath, hint)
 	}
 	return c, err
 }
 
-// tokens builds the credential for the config, and per-runner clients.
+// clients builds the credential and returns a client per runner. App
+// tokens are scoped to the runner's repository or organization and to the
+// runner permission only.
 func (a *app) clients(c *config.Config) (func(config.Runner) *github.Client, error) {
-	switch {
-	case c.Auth.GitHubApp != nil:
+	if c.Auth.GitHubApp != nil {
 		app := c.Auth.GitHubApp
 		keyPath := c.Path(app.PrivateKeyFile)
 		if err := github.CheckPrivateFile(keyPath); err != nil {
@@ -117,68 +134,125 @@ func (a *app) clients(c *config.Config) (func(config.Runner) *github.Client, err
 		if err != nil {
 			return nil, err
 		}
-		byInst := map[int64]*github.Client{}
+		cache := map[string]*github.Client{}
 		return func(r config.Runner) *github.Client {
 			id := app.InstallationID
 			if r.InstallationID != 0 {
 				id = r.InstallationID
 			}
-			if cl, ok := byInst[id]; ok {
+			key := fmt.Sprintf("%d/%s", id, r.Scope())
+			if cl, ok := cache[key]; ok {
 				return cl
 			}
-			cl := github.NewClient(c.APIURL, src.ForInstallation(id))
-			byInst[id] = cl
+			scope := github.ScopeForOrg()
+			if r.Repository != "" {
+				scope = github.ScopeForRepo(r.Repository)
+			}
+			cl := github.NewClient(c.APIURL, src.Scoped(id, scope))
+			cache[key] = cl
 			return cl
 		}, nil
-	default:
-		var tok github.StaticToken
-		if c.Auth.Token.Env != "" {
-			tok = github.StaticToken(os.Getenv(c.Auth.Token.Env))
-			if tok == "" {
-				return nil, fmt.Errorf("auth.token.env: $%s is empty", c.Auth.Token.Env)
-			}
-		} else {
-			t, err := github.ReadTokenFile(c.Path(c.Auth.Token.File))
-			if err != nil {
-				return nil, err
-			}
-			tok = t
-		}
-		cl := github.NewClient(c.APIURL, tok)
-		return func(config.Runner) *github.Client { return cl }, nil
 	}
+	var tok github.StaticToken
+	if env := c.Auth.Token.Env; env != "" {
+		tok = github.StaticToken(os.Getenv(env))
+		if tok == "" {
+			return nil, fmt.Errorf("auth.token.env: $%s is empty", env)
+		}
+		// Keep the token out of every child process (docker and its plugins).
+		os.Unsetenv(env)
+	} else {
+		t, err := github.ReadTokenFile(c.Path(c.Auth.Token.File))
+		if err != nil {
+			return nil, err
+		}
+		tok = t
+	}
+	cl := github.NewClient(c.APIURL, tok)
+	return func(config.Runner) *github.Client { return cl }, nil
 }
 
 func (a *app) images(c *config.Config) *image.Manager {
 	return &image.Manager{
 		Docker:   a.docker,
 		Versions: image.NewRegistry(),
+		Releases: github.NewClient(publicAPI, nil),
 		Name:     c.Image.Name,
 		Extra:    c.Path(c.Image.Extra),
+		MinAge:   c.Image.MinAgeDuration(),
 		Out:      a.errOut,
 	}
 }
 
-// targetVersion picks the runner version to run: the pinned one, else the
-// latest published (when auto-update is on), else the newer of the current
-// image and the one this ghsr release ships with.
-func (a *app) targetVersion(ctx context.Context, c *config.Config, m *image.Manager, log *slog.Logger) (string, error) {
+// targetVersion picks the runner version to run: the pinned one; else the
+// newer of the current image and the one this ghsr ships with, moved up to
+// the newest eligible release when auto-update is on.
+func (a *app) targetVersion(ctx context.Context, c *config.Config, m *image.Manager, log *slog.Logger) string {
 	if c.Image.RunnerVersion != "" {
-		return c.Image.RunnerVersion, nil
+		return c.Image.RunnerVersion
 	}
 	v := image.EmbeddedVersion()
 	if cur, err := m.CurrentVersion(ctx); err == nil && cur != "" && image.CompareVersions(cur, v) > 0 {
 		v = cur
 	}
-	if c.Image.AutoUpdate != "off" {
-		latest, err := m.Latest(ctx)
-		if err != nil {
-			log.Warn("could not check for a newer runner; using what is here", "version", v, "err", err)
-		} else if image.CompareVersions(latest, v) > 0 {
-			v = latest
-		}
+	if c.Image.AutoUpdate == "off" {
+		return v
 	}
-	return v, nil
+	cand, err := m.Latest(ctx, v)
+	if err != nil {
+		log.Warn("could not check for a newer runner; using what is here", "version", v, "err", err)
+		return v
+	}
+	if cand.Note != "" {
+		log.Info("runner update check", "note", cand.Note)
+	}
+	return cand.Version
+}
+
+// owner identifies this installation: the config file on this host. It
+// labels containers and names the lock file.
+func owner(configPath string) string {
+	abs, err := filepath.Abs(configPath)
+	if err != nil {
+		abs = configPath
+	}
+	host, _ := os.Hostname()
+	sum := sha256.Sum256([]byte(host + "\x00" + abs))
+	return hex.EncodeToString(sum[:])[:12]
+}
+
+// lock takes an exclusive, non-blocking lock for this installation so two
+// `ghsr up` (or `up` and `down`) can't fight over the same containers.
+func lock(own string) (release func(), err error) {
+	dir := os.Getenv("XDG_STATE_HOME")
+	switch {
+	case os.Geteuid() == 0:
+		dir = "/run/ghsr"
+	case dir != "":
+		dir = filepath.Join(dir, "ghsr")
+	default:
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return nil, err
+		}
+		dir = filepath.Join(home, ".local", "state", "ghsr")
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	path := filepath.Join(dir, own+".lock")
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		pid, _ := os.ReadFile(path)
+		f.Close()
+		return nil, fmt.Errorf("ghsr up is already running for this config (pid %s); stop it first (Ctrl-C, or systemctl stop ghsr)", string(pid))
+	}
+	_ = f.Truncate(0)
+	_, _ = f.WriteAt([]byte(strconv.Itoa(os.Getpid())), 0)
+	return func() { f.Close() }, nil
 }
 
 func (a *app) upCmd() *cobra.Command {
@@ -187,7 +261,7 @@ func (a *app) upCmd() *cobra.Command {
 		Short: "Build the image if needed and serve jobs until stopped",
 		Long: `Keeps each configured runner pool registered and waiting for jobs. Every
 job runs in a new container that is deleted afterwards. Ctrl-C (or SIGTERM)
-cancels running jobs gracefully and removes the registrations.`,
+cancels running jobs gracefully and removes their registrations.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
@@ -196,6 +270,12 @@ cancels running jobs gracefully and removes the registrations.`,
 				return err
 			}
 			log := a.logger()
+			own := owner(a.configPath)
+			release, err := lock(own)
+			if err != nil {
+				return err
+			}
+			defer release()
 			info, err := a.docker.Info(ctx)
 			if err != nil {
 				return err
@@ -204,65 +284,43 @@ cancels running jobs gracefully and removes the registrations.`,
 			if err != nil {
 				return err
 			}
-			fw, err := a.firewallFor(c, info, log)
-			if err != nil {
-				return err
-			}
 			clientFor, err := a.clients(c)
 			if err != nil {
 				return err
 			}
-			m := a.images(c)
-			version, err := a.targetVersion(ctx, c, m, log)
-			if err != nil {
-				return err
+			if c.APIURL != config.DefaultAPIURL {
+				log.Warn("using a non-default GitHub API; the credential is sent there", "api_url", c.APIURL)
 			}
+			m := a.images(c)
 			s := &supervisor.Supervisor{
 				Config:    c,
 				GitHubFor: func(r config.Runner) supervisor.GitHub { return clientFor(r) },
 				Docker:    a.docker,
 				Images:    m,
 				Arch:      arch,
+				Owner:     own,
 				Log:       log,
 				JobOutput: a.out,
-				Version:   version,
+				Version:   a.targetVersion(ctx, c, m, log),
 			}
-			if fw != nil {
-				s.Firewall = fw
+			if c.Network.FirewallEnabled() {
+				s.Firewall = &firewall.Netns{Docker: a.docker, Policy: firewall.Policy{AllowDNS: c.Network.AllowDNS, Block: c.Network.Block}}
 			}
-			log.Info("starting", "version", Version, "runner", version, "pools", len(c.Runners))
+			log.Info("starting", "ghsr", Version, "config", a.configPath, "runner", s.Version, "pools", len(c.Runners), "docker", info.OperatingSystem)
 			return s.Run(ctx)
 		},
 	}
 }
 
-// firewallFor decides whether the egress firewall can run here.
-func (a *app) firewallFor(c *config.Config, info docker.Info, log *slog.Logger) (*firewall.IPTables, error) {
-	if !c.Network.FirewallEnabled() {
-		log.Warn("egress firewall is off: jobs can reach your LAN, the host and cloud metadata")
-		return nil, nil
-	}
-	switch {
-	case runtime.GOOS != "linux" || info.Desktop():
-		log.Warn("egress firewall is not available with Docker in a VM (Docker Desktop, OrbStack, Colima): jobs can reach your LAN. Use a Linux host for runners that run untrusted code", "os", runtime.GOOS)
-		return nil, nil
-	case info.Rootless():
-		log.Warn("egress firewall is not available with rootless Docker: jobs can reach your LAN")
-		return nil, nil
-	case os.Geteuid() != 0:
-		return nil, errors.New("the egress firewall needs root on Linux: run ghsr with sudo (or as a system service), or set network.firewall: false to run without it")
-	}
-	return firewall.New(), nil
-}
-
 func (a *app) downCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "down",
-		Short: "Stop ghsr containers and remove their runner registrations",
-		Long: `Stops every ghsr job container on this machine (cancelling any job in
-progress), removes their registrations from GitHub, and deletes ghsr's
-networks and firewall rules. Use it after a crash, or when ghsr up isn't
-running; Ctrl-C on ghsr up already does all of this.`,
+		Short: "Clean up after a crash: stop leftover containers and registrations",
+		Long: `Stops this config's ghsr containers (cancelling any job in progress),
+removes their registrations from GitHub, and deletes ghsr's networks.
+ghsr up does the container and registration part itself on Ctrl-C; use down
+after a crash, or to remove the networks. It refuses while ghsr up is
+running.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
@@ -270,6 +328,12 @@ running; Ctrl-C on ghsr up already does all of this.`,
 			if err != nil {
 				return err
 			}
+			own := owner(a.configPath)
+			release, err := lock(own)
+			if err != nil {
+				return err
+			}
+			defer release()
 			clientFor, err := a.clients(c)
 			if err != nil {
 				return err
@@ -283,10 +347,16 @@ running; Ctrl-C on ghsr up already does all of this.`,
 				return err
 			}
 			for _, ct := range cs {
-				fmt.Fprintf(a.out, "stopping %s\n", ct.Name)
-				if err := a.docker.Stop(ctx, ct.Name); err != nil {
-					fmt.Fprintf(a.errOut, "  %v\n", err)
+				if ct.Labels[docker.LabelOwner] != own {
+					continue
 				}
+				fmt.Fprintf(a.out, "removing %s\n", ct.Name)
+				if ct.Labels[docker.LabelRole] == "job" && ct.Status == "running" {
+					if err := a.docker.Stop(ctx, ct.Name); err != nil {
+						fmt.Fprintf(a.errOut, "  %v\n", err)
+					}
+				}
+				a.docker.RemoveForce(ctx, ct.Name)
 				r, ok := byName[ct.Labels[docker.LabelRunner]]
 				id, _ := strconv.ParseInt(ct.Labels[docker.LabelRunnerID], 10, 64)
 				if !ok || id == 0 || ct.Labels[docker.LabelScope] != r.Scope() {
@@ -296,14 +366,8 @@ running; Ctrl-C on ghsr up already does all of this.`,
 					fmt.Fprintf(a.errOut, "  removing registration %d: %v\n", id, err)
 				}
 			}
-			info, _ := a.docker.Info(ctx)
 			for _, r := range c.Runners {
 				name := supervisor.NetworkName(r.Name)
-				if runtime.GOOS == "linux" && !info.Desktop() && os.Geteuid() == 0 {
-					if subnet, err := a.docker.EnsureNetwork(ctx, name, r.Name); err == nil {
-						firewall.New().Remove(ctx, subnet, c.Network.AllowDNS)
-					}
-				}
 				if err := a.docker.RemoveNetwork(ctx, name); err != nil {
 					fmt.Fprintf(a.errOut, "removing network %s: %v\n", name, err)
 				}
@@ -325,26 +389,40 @@ func (a *app) statusCmd() *cobra.Command {
 				return err
 			}
 			m := a.images(c)
-			cur, err := m.CurrentVersion(ctx)
+			info, err := m.CurrentInfo(ctx)
 			if err != nil {
 				return err
 			}
-			if cur == "" {
-				cur = "(not built yet)"
+			if info == nil {
+				fmt.Fprintf(a.out, "image:    %s (not built yet; ghsr ships runner %s)\n", m.Current(), image.EmbeddedVersion())
+			} else {
+				fmt.Fprintf(a.out, "image:    %s  runner %s  base %s\n", m.Current(), info[image.LabelRunnerVersion], info[image.LabelBaseDigest])
 			}
-			fmt.Fprintf(a.out, "image:   %s  runner %s (ghsr ships %s)\n", m.Current(), cur, image.EmbeddedVersion())
+			fw := "on (inside each job's network namespace)"
+			if !c.Network.FirewallEnabled() {
+				fw = "OFF: jobs can reach your LAN, this host and cloud metadata"
+			}
+			fmt.Fprintf(a.out, "firewall: %s\n", fw)
 			cs, err := a.docker.ListManaged(ctx)
 			if err != nil {
 				return err
 			}
-			if len(cs) == 0 {
+			own := owner(a.configPath)
+			tw := tabwriter.NewWriter(a.out, 0, 4, 2, ' ', 0)
+			n := 0
+			for _, ct := range cs {
+				if ct.Labels[docker.LabelOwner] != own || ct.Labels[docker.LabelRole] != "job" {
+					continue
+				}
+				if n == 0 {
+					fmt.Fprintln(tw, "CONTAINER\tRUNNER\tSCOPE\tRUNNER ID\tSTATUS")
+				}
+				n++
+				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", ct.Name, ct.Labels[docker.LabelRunner], ct.Labels[docker.LabelScope], ct.Labels[docker.LabelRunnerID], ct.Status)
+			}
+			if n == 0 {
 				fmt.Fprintln(a.out, "no runner containers running")
 				return nil
-			}
-			tw := tabwriter.NewWriter(a.out, 0, 4, 2, ' ', 0)
-			fmt.Fprintln(tw, "CONTAINER\tRUNNER\tSCOPE\tRUNNER ID\tSTATUS")
-			for _, ct := range cs {
-				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", ct.Name, ct.Labels[docker.LabelRunner], ct.Labels[docker.LabelScope], ct.Labels[docker.LabelRunnerID], ct.Status)
 			}
 			return tw.Flush()
 		},
@@ -389,10 +467,11 @@ func (a *app) imageCmd() *cobra.Command {
 	update := &cobra.Command{
 		Use:   "update",
 		Short: "Rebuild the image if a newer actions/runner is out",
-		Long: `Checks ghcr.io/actions/actions-runner for the newest release and rebuilds
-the image if it is newer than the current one (or if ghsr's Dockerfile or
-your extra Dockerfile changed). Running jobs finish on the old image; the
-next job of every runner starts from the new one, no restart needed.`,
+		Long: `Looks for the newest actions/runner that has a published (non-pre-release)
+GitHub release at least image.min_age old, in the same major version, with
+its image on ghcr.io, and rebuilds if it is newer than the current one (or
+if ghsr's Dockerfile or your extra Dockerfile changed). Running jobs finish
+on the old image; the next job of every runner starts from the new one.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
@@ -404,26 +483,30 @@ next job of every runner starts from the new one, no restart needed.`,
 				return fmt.Errorf("image.runner_version pins %s; change it in %s to update", c.Image.RunnerVersion, a.configPath)
 			}
 			m := a.images(c)
-			latest, err := m.Latest(ctx)
-			if err != nil {
-				return err
-			}
 			cur, err := m.CurrentVersion(ctx)
 			if err != nil {
 				return err
 			}
-			if cur != "" && image.CompareVersions(cur, latest) > 0 {
-				latest = cur
+			base := image.EmbeddedVersion()
+			if cur != "" && image.CompareVersions(cur, base) > 0 {
+				base = cur
 			}
-			built, err := m.Ensure(ctx, latest)
+			cand, err := m.Latest(ctx, base)
+			if err != nil {
+				return err
+			}
+			if cand.Note != "" {
+				fmt.Fprintln(a.out, "note:", cand.Note)
+			}
+			built, err := m.Ensure(ctx, cand.Version)
 			if err != nil {
 				return err
 			}
 			if !built {
-				fmt.Fprintf(a.out, "up to date (runner %s)\n", latest)
+				fmt.Fprintf(a.out, "up to date (runner %s)\n", cand.Version)
 				return nil
 			}
-			fmt.Fprintf(a.out, "updated %s to runner %s\n", m.Current(), latest)
+			fmt.Fprintf(a.out, "updated %s to runner %s\n", m.Current(), cand.Version)
 			if removed, err := m.Prune(ctx); err == nil && len(removed) > 0 {
 				fmt.Fprintf(a.out, "removed old images: %v\n", removed)
 			}
@@ -433,7 +516,7 @@ next job of every runner starts from the new one, no restart needed.`,
 
 	prune := &cobra.Command{
 		Use:   "prune",
-		Short: "Remove old ghsr images",
+		Short: "Remove old ghsr-built images",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			c, err := a.loadConfig()

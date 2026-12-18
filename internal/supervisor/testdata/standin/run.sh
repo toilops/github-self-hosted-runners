@@ -9,9 +9,17 @@ say "$(grep -E '^NoNewPrivs' /proc/self/status | tr -s '\t ' ' ')"
 if command -v sudo >/dev/null; then say "sudo present"; else say "sudo absent"; fi
 if [ -e /home/runner/_work/previous-job ]; then say "LEAK from a previous job"; fi
 touch /home/runner/_work/previous-job
-for t in 169.254.169.254:80 10.0.0.1:80; do
-  if timeout 3 bash -c "exec 3<>/dev/tcp/${t%:*}/${t#*:}" 2>/dev/null; then say "reach $t open"; else say "reach $t blocked"; fi
+gw=$(ip -4 route show default | awk '{print $3; exit}')
+for t in 169.254.169.254:80 10.0.0.1:80 192.168.1.1:80 "$gw:22" "$gw:2375" "[fd00::1]:80"; do
+  host=${t%:*}; host=${host#[}; host=${host%]}
+  if timeout 3 bash -c "exec 3<>/dev/tcp/$host/${t##*:}" 2>/dev/null; then say "reach $t open"; else say "reach $t blocked"; fi
 done
+say "gateway=$gw"
+if getent hosts github.com >/dev/null 2>&1; then say "dns ok"; else say "dns failed"; fi
+if iptables -S >/dev/null 2>&1; then say "iptables usable by job"; else say "iptables denied"; fi
+if [ ! -e /proc/sys/net/ipv6 ]; then say "ipv6 off (no kernel support)"
+elif [ "$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6)" = 1 ]; then say "ipv6 off (disabled)"
+else say "ipv6 ON"; fi
 case "$*" in
   *sleep*) trap 'say "got SIGTERM"; exit 143' TERM; say "waiting for a job"; sleep 300 & wait; exit 0 ;;
 esac

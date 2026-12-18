@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -81,7 +82,7 @@ func TestInstallationTokenCachedAndRefreshed(t *testing.T) {
 			return
 		}
 		if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ey") {
-			http.Error(w, "no jwt", 401)
+			http.Error(w, "no jwt", http.StatusUnauthorized)
 			return
 		}
 		n := mints.Add(1)
@@ -127,7 +128,7 @@ func TestJITAndDelete(t *testing.T) {
 	var got JITRequest
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer pat" {
-			http.Error(w, "auth", 401)
+			http.Error(w, "auth", http.StatusUnauthorized)
 			return
 		}
 		switch {
@@ -143,7 +144,9 @@ func TestJITAndDelete(t *testing.T) {
 		case r.Method == "DELETE":
 			w.WriteHeader(404)
 		case r.URL.Path == "/orgs/octo/actions/runner-groups":
-			json.NewEncoder(w).Encode(map[string]any{"runner_groups": []map[string]any{{"id": 1, "name": "Default"}, {"id": 5, "name": "CI"}}})
+			json.NewEncoder(w).Encode(map[string]any{"runner_groups": []map[string]any{{"id": 1, "name": "Default", "allows_public_repositories": true}, {"id": 5, "name": "CI"}}})
+		case r.URL.Path == "/orgs/octo/actions/runner-groups/1":
+			json.NewEncoder(w).Encode(map[string]any{"id": 1, "name": "Default", "allows_public_repositories": true})
 		case r.URL.Path == "/repos/octo/pub":
 			json.NewEncoder(w).Encode(map[string]any{"private": false, "visibility": "public"})
 		case r.URL.Path == "/repos/octo/int":
@@ -170,10 +173,13 @@ func TestJITAndDelete(t *testing.T) {
 	if err := c.DeleteRunner(ctx, "orgs/octo", 100); err != nil {
 		t.Errorf("404 on delete should be nil: %v", err)
 	}
-	if id, err := c.RunnerGroupID(ctx, "octo", "ci"); err != nil || id != 5 {
-		t.Errorf("group %d %v", id, err)
+	if g, err := c.RunnerGroupByName(ctx, "octo", "ci"); err != nil || g.ID != 5 || g.AllowsPublicRepositories {
+		t.Errorf("group %+v %v", g, err)
 	}
-	if _, err := c.RunnerGroupID(ctx, "octo", "nope"); err == nil {
+	if g, err := c.RunnerGroupByID(ctx, "octo", 1); err != nil || !g.AllowsPublicRepositories {
+		t.Errorf("group by id %+v %v", g, err)
+	}
+	if _, err := c.RunnerGroupByName(ctx, "octo", "nope"); err == nil {
 		t.Error("want error for unknown group")
 	}
 	if p, err := c.RepoIsPrivate(ctx, "octo/pub"); err != nil || p {
@@ -185,6 +191,81 @@ func TestJITAndDelete(t *testing.T) {
 	_, err = c.GenerateJITConfig(ctx, "repos/octo/none", JITRequest{Name: "x"})
 	if !IsStatus(err, 404) {
 		t.Errorf("want 404 APIError, got %v", err)
+	}
+}
+
+func TestScopedInstallationToken(t *testing.T) {
+	_, keyPEM := newKey(t)
+	var bodies []string
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		bodies = append(bodies, r.URL.Path+" "+string(b))
+		json.NewEncoder(w).Encode(map[string]any{"token": "t", "expires_at": time.Now().Add(time.Hour)})
+	}))
+	defer srv.Close()
+	src, _ := NewAppTokenSource(srv.URL, 42, 7, keyPEM)
+	src.client.HTTP = srv.Client()
+	ctx := context.Background()
+	src.Scoped(9, ScopeForRepo("octo/ui")).Token(ctx)
+	src.Scoped(7, ScopeForOrg()).Token(ctx)
+	want := []string{
+		`/app/installations/9/access_tokens {"repositories":["ui"],"permissions":{"administration":"write","metadata":"read"}}`,
+		`/app/installations/7/access_tokens {"permissions":{"organization_self_hosted_runners":"write"}}`,
+	}
+	if strings.Join(bodies, "\n") != strings.Join(want, "\n") {
+		t.Errorf("token requests:\n%s", strings.Join(bodies, "\n"))
+	}
+}
+
+func TestRateLimits(t *testing.T) {
+	now := time.Now()
+	for name, tc := range map[string]struct {
+		status  int
+		headers map[string]string
+		message string
+		want    bool
+	}{
+		"permission":   {403, nil, "Resource not accessible by integration", false},
+		"primary":      {403, map[string]string{"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": fmt.Sprint(now.Add(2 * time.Minute).Unix())}, "API rate limit exceeded", true},
+		"secondary":    {403, map[string]string{"Retry-After": "30"}, "You have exceeded a secondary rate limit", true},
+		"429":          {429, nil, "", true},
+		"message only": {403, nil, "You have exceeded a secondary rate limit", true},
+		"server error": {502, nil, "", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				for k, v := range tc.headers {
+					w.Header().Set(k, v)
+				}
+				w.WriteHeader(tc.status)
+				json.NewEncoder(w).Encode(map[string]string{"message": tc.message})
+			}))
+			defer srv.Close()
+			c := NewClient(srv.URL, StaticToken("pat"))
+			c.HTTP = srv.Client()
+			_, err := c.GenerateJITConfig(context.Background(), "repos/o/r", JITRequest{Name: "x"})
+			d, ok := RateLimited(err)
+			if ok != tc.want || (ok && d <= 0) {
+				t.Errorf("RateLimited = %v %v (err %v)", d, ok, err)
+			}
+		})
+	}
+}
+
+func TestReleaseByTag(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/repos/actions/runner/releases/tags/v2.339.1" || r.Header.Get("Authorization") != "" {
+			w.WriteHeader(404)
+			return
+		}
+		io.WriteString(w, `{"tag_name":"v2.339.1","prerelease":false,"draft":false,"published_at":"2026-12-01T00:00:00Z"}`)
+	}))
+	defer srv.Close()
+	c := NewClient(srv.URL, nil)
+	c.HTTP = srv.Client()
+	r, err := c.ReleaseByTag(context.Background(), "actions/runner", "v2.339.1")
+	if err != nil || r.Prerelease || r.PublishedAt.IsZero() {
+		t.Fatalf("%+v %v", r, err)
 	}
 }
 

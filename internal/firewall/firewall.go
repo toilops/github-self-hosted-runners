@@ -1,95 +1,160 @@
-// Package firewall keeps job containers away from the LAN, the cloud
-// metadata endpoint and the host, using Docker's DOCKER-USER iptables chain.
-// It works only where Docker runs on this host's Linux kernel; with Docker
-// Desktop, OrbStack or Colima the containers live in a VM these rules can't
-// reach.
+// Package firewall keeps job containers away from the LAN, the host, cloud
+// metadata and IPv6, by applying rules inside each job's own network
+// namespace rather than on the host.
+//
+// For every job ghsr starts a "holder" container that owns a fresh network
+// namespace on the pool's network (no capabilities, IPv6 disabled). A
+// one-shot helper joins that namespace with only CAP_NET_ADMIN and loads
+// the rules with iptables-restore; then the job container joins the same
+// namespace with every capability dropped, so it can't change them. This
+// works the same with Docker Engine on Linux, Docker Desktop, OrbStack,
+// Colima and rootless Docker, and needs no root on the host.
 package firewall
 
 import (
 	"context"
 	"fmt"
-	"net"
-	"os/exec"
+	"net/netip"
+	"regexp"
 	"strings"
 )
 
-const comment = "ghsr egress"
-
-// Blocked are the destinations jobs may not reach: link-local (including
-// 169.254.169.254, the cloud metadata service), RFC 1918 private ranges and
-// CGNAT (Tailscale and similar).
-var Blocked = []string{"169.254.0.0/16", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"}
-
-// Runner runs a command (iptables) and returns its combined output.
-type Runner func(ctx context.Context, name string, args ...string) ([]byte, error)
-
-func execRunner(ctx context.Context, name string, args ...string) ([]byte, error) {
-	return exec.CommandContext(ctx, name, args...).CombinedOutput()
+// Blocked are the IPv4 destinations jobs may not reach.
+var Blocked = []string{
+	"0.0.0.0/8",      // "this network"; OrbStack's host alias lives here
+	"10.0.0.0/8",     // RFC 1918
+	"100.64.0.0/10",  // CGNAT: Tailscale and similar
+	"169.254.0.0/16", // link-local, including 169.254.169.254 (cloud metadata)
+	"172.16.0.0/12",  // RFC 1918, and Docker's own bridge networks
+	"192.0.0.0/24",   // IETF protocol assignments
+	"192.168.0.0/16", // RFC 1918; Docker Desktop's host.docker.internal
+	"198.18.0.0/15",  // benchmarking; used by some VPNs and VM networks
+	"224.0.0.0/4",    // multicast
+	"240.0.0.0/4",    // reserved, broadcast
 }
 
-// IPTables applies the rules with iptables.
-type IPTables struct {
-	Run Runner
+// Docker is what the firewall needs from Docker.
+type Docker interface {
+	StartHolder(ctx context.Context, name, image, network string, labels map[string]string) error
+	Exec(ctx context.Context, name string, args ...string) (string, error)
+	NetAdmin(ctx context.Context, image, netContainer string, stdin []byte, command string, args ...string) (string, error)
+	RemoveForce(ctx context.Context, name string)
 }
 
-// New returns an IPTables that runs the real iptables.
-func New() *IPTables { return &IPTables{Run: execRunner} }
+// Policy is what jobs may reach.
+type Policy struct {
+	AllowDNS []string // LAN resolvers allowed on port 53
+	Block    []string // extra IPv4 CIDRs to block
+}
 
-// Rules returns the iptables rule specs (without -I/-C and chain) for a
-// subnet, in insertion order: DROPs first, then the exceptions, since each
-// is inserted at the top of the chain and so ends up above the DROPs.
-func Rules(subnet string, allowDNS []string) [][]string {
-	var rules [][]string
-	for _, dst := range Blocked {
-		rules = append(rules, []string{"DOCKER-USER", "-s", subnet, "-d", dst, "-j", "DROP"})
+// Netns applies a Policy inside each job's network namespace.
+type Netns struct {
+	Docker Docker
+	Policy Policy
+}
+
+// Secure starts the holder for one job, applies the rules in its namespace
+// and returns the --network value the job must use. cleanup removes the
+// holder; call it after the job container is gone. On any error nothing is
+// left running and the job must not start.
+func (f *Netns) Secure(ctx context.Context, holder, image, network, gateway string, labels map[string]string) (jobNetwork string, cleanup func(), err error) {
+	f.Docker.RemoveForce(ctx, holder)
+	if err := f.Docker.StartHolder(ctx, holder, image, network, labels); err != nil {
+		return "", nil, fmt.Errorf("starting the network holder: %w", err)
 	}
-	// Traffic within the runner's own network.
-	rules = append(rules, []string{"DOCKER-USER", "-s", subnet, "-d", subnet, "-j", "RETURN"})
-	for _, dns := range allowDNS {
-		for _, proto := range []string{"udp", "tcp"} {
-			rules = append(rules, []string{"DOCKER-USER", "-s", subnet, "-d", dns, "-p", proto, "--dport", "53", "-j", "RETURN"})
+	remove := func() { f.Docker.RemoveForce(context.Background(), holder) }
+	defer func() {
+		if err != nil {
+			remove()
+		}
+	}()
+	resolv, err := f.Docker.Exec(ctx, holder, "cat", "/etc/resolv.conf")
+	if err != nil {
+		return "", nil, fmt.Errorf("reading the job's resolv.conf: %w", err)
+	}
+	dns := append(append([]string{}, f.Policy.AllowDNS...), ExtServers(resolv)...)
+	block := append(append([]string{}, f.Policy.Block...), gatewayCIDR(gateway)...)
+	v4, v6 := Rules(dns, block)
+	if out, err := f.Docker.NetAdmin(ctx, image, holder, v4, "iptables-restore"); err != nil {
+		return "", nil, fmt.Errorf("applying IPv4 rules: %w %s", err, out)
+	}
+	if _, err := f.Docker.NetAdmin(ctx, image, holder, v6, "ip6tables-restore"); err != nil {
+		// Without IPv6 support in the kernel there is nothing to filter;
+		// anything else must have IPv6 disabled by the holder's sysctl.
+		if v, cerr := f.Docker.Exec(ctx, holder, "cat", "/proc/sys/net/ipv6/conf/all/disable_ipv6"); cerr == nil && strings.TrimSpace(v) != "1" {
+			return "", nil, fmt.Errorf("applying IPv6 rules: %w", err)
 		}
 	}
-	// The host itself: sshd, databases, anything listening on its addresses.
-	rules = append(rules, []string{"INPUT", "-s", subnet, "-m", "conntrack", "--ctstate", "NEW", "-j", "DROP"})
-	for i := range rules {
-		rules[i] = append(rules[i], "-m", "comment", "--comment", comment)
-	}
-	return rules
+	return "container:" + holder, remove, nil
 }
 
-// Apply adds any missing rules for subnet. It is idempotent, and cheap
-// enough to run before every job (Docker flushes DOCKER-USER on restart).
-func (f *IPTables) Apply(ctx context.Context, subnet string, allowDNS []string) error {
-	if _, _, err := net.ParseCIDR(subnet); err != nil || strings.Contains(subnet, ":") {
-		return fmt.Errorf("not an IPv4 subnet: %q", subnet)
-	}
+// Rules returns iptables-restore input for IPv4 and IPv6. IPv4: loopback
+// and the DNS servers on port 53 are allowed, the blocked ranges rejected,
+// everything else (the internet) allowed. IPv6: nothing but loopback.
+func Rules(allowDNS, extraBlock []string) (v4, v6 []byte) {
+	var b strings.Builder
+	b.WriteString("*filter\n:INPUT ACCEPT [0:0]\n:FORWARD DROP [0:0]\n:OUTPUT ACCEPT [0:0]\n")
+	b.WriteString("-A OUTPUT -o lo -j ACCEPT\n")
+	seen := map[string]bool{}
 	for _, d := range allowDNS {
-		if ip := net.ParseIP(d); ip == nil || ip.To4() == nil {
-			return fmt.Errorf("not an IPv4 address: %q", d)
-		}
-	}
-	if out, err := f.Run(ctx, "iptables", "-w", "-n", "-L", "DOCKER-USER"); err != nil {
-		return fmt.Errorf("no DOCKER-USER chain (is Docker running with iptables enabled, and is ghsr running as root?): %s", strings.TrimSpace(string(out)))
-	}
-	for _, r := range Rules(subnet, allowDNS) {
-		if _, err := f.Run(ctx, "iptables", append([]string{"-w", "-C"}, r...)...); err == nil {
+		a, err := netip.ParseAddr(d)
+		if err != nil || !a.Is4() || seen[d] {
 			continue
 		}
-		if out, err := f.Run(ctx, "iptables", append([]string{"-w", "-I"}, r...)...); err != nil {
-			return fmt.Errorf("iptables -I %s: %s", strings.Join(r, " "), strings.TrimSpace(string(out)))
+		seen[d] = true
+		for _, proto := range []string{"udp", "tcp"} {
+			fmt.Fprintf(&b, "-A OUTPUT -d %s/32 -p %s --dport 53 -j ACCEPT\n", a, proto)
 		}
 	}
-	return nil
+	for _, c := range append(append([]string{}, Blocked...), extraBlock...) {
+		p, err := netip.ParsePrefix(c)
+		if err != nil || !p.Addr().Is4() {
+			continue
+		}
+		fmt.Fprintf(&b, "-A OUTPUT -d %s -j REJECT --reject-with icmp-net-unreachable\n", p.Masked())
+	}
+	b.WriteString("COMMIT\n")
+	v6 = []byte("*filter\n:INPUT DROP [0:0]\n:FORWARD DROP [0:0]\n:OUTPUT DROP [0:0]\n-A INPUT -i lo -j ACCEPT\n-A OUTPUT -o lo -j ACCEPT\nCOMMIT\n")
+	return []byte(b.String()), v6
 }
 
-// Remove deletes the rules for subnet (used by `ghsr down`).
-func (f *IPTables) Remove(ctx context.Context, subnet string, allowDNS []string) {
-	for _, r := range Rules(subnet, allowDNS) {
-		for {
-			if _, err := f.Run(ctx, "iptables", append([]string{"-w", "-D"}, r...)...); err != nil {
-				break
+var extServersRE = regexp.MustCompile(`(?m)^#\s*ExtServers:\s*\[([^\]]*)\]`)
+
+// ExtServers returns the upstream DNS servers Docker's embedded resolver
+// queries from inside the container's namespace, as listed in the
+// container's resolv.conf. Servers written host(...) are queried from the
+// host's namespace and need no rule.
+func ExtServers(resolvConf string) []string {
+	m := extServersRE.FindStringSubmatch(resolvConf)
+	if m == nil {
+		// No embedded resolver: the nameserver lines are used directly.
+		var out []string
+		for _, line := range strings.Split(resolvConf, "\n") {
+			if f := strings.Fields(line); len(f) >= 2 && f[0] == "nameserver" {
+				if a, err := netip.ParseAddr(f[1]); err == nil && a.Is4() && !a.IsLoopback() {
+					out = append(out, a.String())
+				}
 			}
 		}
+		return out
 	}
+	var out []string
+	for _, s := range strings.Fields(m[1]) {
+		if strings.HasPrefix(s, "host(") {
+			continue
+		}
+		if a, err := netip.ParseAddr(s); err == nil && a.Is4() {
+			out = append(out, a.String())
+		} else if ap, err := netip.ParseAddrPort(s); err == nil && ap.Addr().Is4() {
+			out = append(out, ap.Addr().String())
+		}
+	}
+	return out
+}
+
+func gatewayCIDR(gw string) []string {
+	if a, err := netip.ParseAddr(gw); err == nil && a.Is4() {
+		return []string{a.String() + "/32"}
+	}
+	return nil
 }

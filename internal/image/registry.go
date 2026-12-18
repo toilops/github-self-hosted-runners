@@ -54,25 +54,28 @@ func (r *Registry) token(ctx context.Context) (string, error) {
 	return out.Token, nil
 }
 
-var semverRE = regexp.MustCompile(`^\d+\.\d+\.\d+$`)
+var (
+	semverRE = regexp.MustCompile(`^\d+\.\d+\.\d+$`)
+	digestRE = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+)
 
-// LatestVersion returns the highest x.y.z tag of the base image.
-func (r *Registry) LatestVersion(ctx context.Context) (string, error) {
+// Versions returns the x.y.z tags of the base image.
+func (r *Registry) Versions(ctx context.Context) ([]string, error) {
 	tok, err := r.token(ctx)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	next := fmt.Sprintf("/v2/%s/tags/list?n=1000", r.Repo)
-	latest := ""
+	var versions []string
 	for page := 0; next != "" && page < 50; page++ {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.BaseURL+next, nil)
 		if err != nil {
-			return "", err
+			return nil, err
 		}
 		req.Header.Set("Authorization", "Bearer "+tok)
 		resp, err := r.HTTP.Do(req)
 		if err != nil {
-			return "", err
+			return nil, err
 		}
 		var out struct {
 			Tags []string `json:"tags"`
@@ -82,22 +85,22 @@ func (r *Registry) LatestVersion(ctx context.Context) (string, error) {
 		status := resp.Status
 		resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
-			return "", fmt.Errorf("listing %s tags: %s", r.Repo, status)
+			return nil, fmt.Errorf("listing %s tags: %s", r.Repo, status)
 		}
 		if err != nil {
-			return "", fmt.Errorf("listing %s tags: %w", r.Repo, err)
+			return nil, fmt.Errorf("listing %s tags: %w", r.Repo, err)
 		}
 		for _, t := range out.Tags {
-			if semverRE.MatchString(t) && (latest == "" || CompareVersions(t, latest) > 0) {
-				latest = t
+			if semverRE.MatchString(t) {
+				versions = append(versions, t)
 			}
 		}
 		next = nextLink(link)
 	}
-	if latest == "" {
-		return "", fmt.Errorf("no version tags found for %s", r.Repo)
+	if len(versions) == 0 {
+		return nil, fmt.Errorf("no version tags found for %s", r.Repo)
 	}
-	return latest, nil
+	return versions, nil
 }
 
 // nextLink extracts the path of a `Link: <...>; rel="next"` header.
@@ -148,7 +151,7 @@ func (r *Registry) Digest(ctx context.Context, tag string) (string, error) {
 		return "", fmt.Errorf("resolving %s:%s: %s", BaseRepository, tag, resp.Status)
 	}
 	d := resp.Header.Get("Docker-Content-Digest")
-	if !regexp.MustCompile(`^sha256:[0-9a-f]{64}$`).MatchString(d) {
+	if !digestRE.MatchString(d) {
 		return "", errors.New("registry returned no usable digest")
 	}
 	return d, nil

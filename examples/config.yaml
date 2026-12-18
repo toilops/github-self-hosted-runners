@@ -1,5 +1,6 @@
 # Every ghsr setting, with its default. Copy to ~/.config/ghsr/config.yaml
 # (or /etc/ghsr/config.yaml for a system service) and trim what you don't need.
+# The file and its directory must not be writable by other users.
 
 # GitHub REST API. Change only for GitHub Enterprise Server.
 api_url: https://api.github.com
@@ -8,6 +9,8 @@ auth:
   # A GitHub App (recommended). Permissions:
   #   repository runners:   Repository > Administration: Read and write
   #   organization runners: Organization > Self-hosted runners: Read and write
+  # ghsr asks for installation tokens limited to the one repository (or the
+  # runner permission alone) each pool needs.
   github_app:
     app_id: 123456
     installation_id: 7890123          # from the App's installation URL
@@ -18,31 +21,40 @@ auth:
   #   env: GHSR_TOKEN                 # or read it from the environment
 
 image:
-  name: ghsr/runner                   # local image repository
+  name: localhost/ghsr-runner         # local image repository (never pulled)
   auto_update: daily                  # off | daily | weekly
-  # runner_version: 2.339.1           # pin a version (turns auto_update off)
+  min_age: 72h                        # adopt a runner release once it is this old
+  # runner_version: 2.339.0           # pin a version (remove auto_update, or set it to off)
   # extra: node.Dockerfile            # your own layers; see examples/node.Dockerfile
 
 network:
-  firewall: true                      # Linux only; see README, "Network"
+  # Jobs can't reach your LAN, this host, cloud metadata or IPv6. If that
+  # can't be enforced ghsr refuses to start; false runs jobs without it.
+  firewall: true
   allow_dns: []                       # e.g. [192.168.1.1] if this host resolves through the LAN
+  block: []                           # extra IPv4 CIDRs to block, e.g. [203.0.113.0/24]
 
 runners:
-  # A repository runner pool.
-  - name: myfood-ui                   # lower case; names containers, networks and runners
-    repository: BondAnthony/myfood-ui
-    labels: [myfood]                  # self-hosted, linux and x64/arm64 are always added
+  # A repository runner pool. The repository must be private unless
+  # allow_public is set.
+  - name: app                         # lower case; names containers, networks and runners
+    repository: octo-org/app
+    labels: [app]                     # at least one; self-hosted, linux and x64/arm64 are added
     count: 2                          # runners waiting for jobs at once
     resources:
       cpus: 2
-      memory: 4g
-      tmp_size: 2g
+      memory: 4g                      # swap is capped at the same size
+      tmp_size: 2g                    # /tmp tmpfs
       pids_limit: 2048
-    # allow_public: false             # refuse public repositories (fork PRs could run code here)
+      max_job_duration: 6h            # stop a job container after this long
+      # disk: 20g                     # writable layer cap (overlay2 on xfs with pquota, btrfs, zfs)
+    # allow_public: false             # public repositories: fork PRs could run code here
 
-  # An organization runner pool, in a runner group.
-  - name: toilops
-    organization: toilops
-    runner_group: Default
-    labels: [toilops]
+  # An organization runner pool. Use a dedicated runner group limited to the
+  # repositories it should serve, with "Allow public repositories" off;
+  # ghsr refuses a group that allows them.
+  - name: octo
+    organization: octo-org
+    runner_group: ghsr
+    labels: [octo-ghsr]
     # installation_id: 1234567        # if the App is installed on this org separately

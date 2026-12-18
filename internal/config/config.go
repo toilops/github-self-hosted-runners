@@ -5,23 +5,29 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 
 	"go.yaml.in/yaml/v3"
 )
 
 // Defaults.
 const (
-	DefaultAPIURL     = "https://api.github.com"
-	DefaultImageName  = "ghsr/runner"
+	DefaultAPIURL = "https://api.github.com"
+	// DefaultImageName is under localhost/ so it can never resolve to a
+	// Docker Hub repository someone else controls.
+	DefaultImageName  = "localhost/ghsr-runner"
 	DefaultCPUs       = "2"
 	DefaultMemory     = "4g"
 	DefaultTmpSize    = "2g"
 	DefaultPidsLimit  = 2048
 	DefaultAutoUpdate = "daily"
+	DefaultMinAge     = "72h"
+	DefaultMaxJob     = "6h"
 )
 
 // Config is the whole configuration file.
@@ -61,11 +67,14 @@ type TokenAuth struct {
 
 // Image controls the runner image ghsr builds locally.
 type Image struct {
-	// Name is the local image repository. Default ghsr/runner.
+	// Name is the local image repository. Default localhost/ghsr-runner.
 	Name string `yaml:"name"`
 	// AutoUpdate is off, daily or weekly: how often `ghsr up` checks for a
 	// new actions/runner release and rebuilds. Default daily.
 	AutoUpdate string `yaml:"auto_update"`
+	// MinAge is how long a runner release must have been published before
+	// auto-update adopts it (a Go duration, e.g. 72h). Default 72h.
+	MinAge string `yaml:"min_age"`
 	// RunnerVersion pins the actions/runner version (e.g. 2.339.0) and turns
 	// off automatic updates.
 	RunnerVersion string `yaml:"runner_version"`
@@ -78,10 +87,14 @@ type Image struct {
 // Network controls job egress.
 type Network struct {
 	// Firewall blocks job containers from private ranges, link-local
-	// (cloud metadata) and the host. Linux only. Default true.
+	// (cloud metadata), the host and IPv6. Default true. When it can't be
+	// enforced, ghsr refuses to start rather than run without it.
 	Firewall *bool `yaml:"firewall"`
 	// AllowDNS lists LAN DNS resolvers jobs may reach on port 53.
 	AllowDNS []string `yaml:"allow_dns"`
+	// Block adds IPv4 ranges (CIDR) jobs may not reach, e.g. corporate
+	// networks on public addresses.
+	Block []string `yaml:"block"`
 }
 
 // FirewallEnabled reports whether the egress firewall is on.
@@ -112,6 +125,24 @@ type Resources struct {
 	Memory    string `yaml:"memory"`
 	TmpSize   string `yaml:"tmp_size"`
 	PidsLimit int    `yaml:"pids_limit"`
+	// MaxJobDuration stops a container after this long (Go duration).
+	// Default 6h.
+	MaxJobDuration string `yaml:"max_job_duration"`
+	// Disk caps the container's writable layer (docker --storage-opt
+	// size=). Only some storage drivers support it; empty means no cap.
+	Disk string `yaml:"disk"`
+}
+
+// MaxJob returns MaxJobDuration parsed (validated by Validate).
+func (r Resources) MaxJob() time.Duration {
+	d, _ := time.ParseDuration(r.MaxJobDuration)
+	return d
+}
+
+// MinAgeDuration returns MinAge parsed (validated by Validate).
+func (i Image) MinAgeDuration() time.Duration {
+	d, _ := time.ParseDuration(i.MinAge)
+	return d
 }
 
 // Scope is where a runner registers: "repos/owner/name" or "orgs/name".
@@ -141,13 +172,26 @@ func DefaultPath() string {
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return "config.yaml"
+		return SystemPath
 	}
-	return filepath.Join(home, ".config", "ghsr", "config.yaml")
+	p := filepath.Join(home, ".config", "ghsr", "config.yaml")
+	// root (sudo, a system service) uses /etc/ghsr unless root has its own.
+	if os.Geteuid() == 0 {
+		if _, err := os.Stat(p); err != nil {
+			return SystemPath
+		}
+	}
+	return p
 }
+
+// SystemPath is the config file for a system-wide install.
+const SystemPath = "/etc/ghsr/config.yaml"
 
 // Load reads, defaults and validates a config file.
 func Load(path string) (*Config, error) {
+	if err := checkConfigFile(path); err != nil {
+		return nil, err
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
@@ -173,6 +217,9 @@ func Parse(data []byte) (*Config, error) {
 	if err := dec.Decode(&c); err != nil {
 		return nil, err
 	}
+	if c.Image.RunnerVersion != "" && c.Image.AutoUpdate != "" && c.Image.AutoUpdate != "off" {
+		return nil, errors.New("image.runner_version pins the version; remove image.auto_update or set it to off")
+	}
 	c.applyDefaults()
 	if err := c.Validate(); err != nil {
 		return nil, err
@@ -193,6 +240,10 @@ func (c *Config) applyDefaults() {
 	}
 	if c.Image.RunnerVersion != "" {
 		c.Image.AutoUpdate = "off"
+		c.Image.RunnerVersion = strings.TrimPrefix(c.Image.RunnerVersion, "v")
+	}
+	if c.Image.MinAge == "" {
+		c.Image.MinAge = DefaultMinAge
 	}
 	for i := range c.Runners {
 		r := &c.Runners[i]
@@ -214,6 +265,9 @@ func (c *Config) applyDefaults() {
 		if r.Resources.PidsLimit == 0 {
 			r.Resources.PidsLimit = DefaultPidsLimit
 		}
+		if r.Resources.MaxJobDuration == "" {
+			r.Resources.MaxJobDuration = DefaultMaxJob
+		}
 	}
 }
 
@@ -221,6 +275,7 @@ var (
 	nameRE    = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]{0,39}$`)
 	ownerRE   = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$`)
 	repoRE    = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9_.-]{1,100}$`)
+	imageRE   = regexp.MustCompile(`^[a-z0-9]+(?:[._-][a-z0-9]+)*(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)*$`)
 	labelRE   = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,100}$`)
 	versionRE = regexp.MustCompile(`^\d+\.\d+\.\d+$`)
 	sizeRE    = regexp.MustCompile(`^\d+[bkmgBKMG]?$`)
@@ -262,11 +317,21 @@ func (c *Config) Validate() error {
 	if v := c.Image.RunnerVersion; v != "" && !versionRE.MatchString(strings.TrimPrefix(v, "v")) {
 		bad("image.runner_version must look like 2.339.0")
 	}
-	c.Image.RunnerVersion = strings.TrimPrefix(c.Image.RunnerVersion, "v")
+	if !imageRE.MatchString(c.Image.Name) || strings.HasPrefix(c.Image.Name, "docker.io/") || !strings.Contains(c.Image.Name, "/") {
+		bad("image.name must be a local repository name such as localhost/ghsr-runner")
+	}
+	if d, err := time.ParseDuration(c.Image.MinAge); err != nil || d < 0 {
+		bad("image.min_age must be a duration such as 72h")
+	}
 
 	for _, d := range c.Network.AllowDNS {
-		if !regexp.MustCompile(`^\d{1,3}(\.\d{1,3}){3}$`).MatchString(d) {
+		if a, err := netip.ParseAddr(d); err != nil || !a.Is4() {
 			bad("network.allow_dns: %q is not an IPv4 address", d)
+		}
+	}
+	for _, b := range c.Network.Block {
+		if p, err := netip.ParsePrefix(b); err != nil || !p.Addr().Is4() {
+			bad("network.block: %q is not an IPv4 CIDR", b)
 		}
 	}
 
@@ -290,7 +355,7 @@ func (c *Config) Validate() error {
 		case r.Repository != "" && r.Organization != "":
 			bad("%s: set repository or organization, not both", where)
 		case r.Repository != "":
-			if !repoRE.MatchString(r.Repository) {
+			if name := r.Repository[strings.Index(r.Repository, "/")+1:]; !repoRE.MatchString(r.Repository) || name == "." || name == ".." {
 				bad("%s: repository must look like owner/name", where)
 			}
 			if r.RunnerGroup != "" {
@@ -303,10 +368,19 @@ func (c *Config) Validate() error {
 		default:
 			bad("%s: set repository or organization", where)
 		}
+		custom := 0
 		for _, l := range r.Labels {
 			if !labelRE.MatchString(l) {
 				bad("%s: label %q has characters GitHub doesn't allow", where, l)
 			}
+			switch strings.ToLower(l) {
+			case "self-hosted", "linux", "x64", "arm64":
+			default:
+				custom++
+			}
+		}
+		if custom == 0 {
+			bad("%s: add at least one label of your own (e.g. labels: [%s]), so only workflows that ask for these runners get them", where, r.Name)
 		}
 		if r.Count < 1 || r.Count > 32 {
 			bad("%s: count must be between 1 and 32", where)
@@ -325,6 +399,12 @@ func (c *Config) Validate() error {
 		}
 		if r.Resources.PidsLimit < 64 {
 			bad("%s: resources.pids_limit must be at least 64", where)
+		}
+		if d, err := time.ParseDuration(r.Resources.MaxJobDuration); err != nil || d < time.Minute {
+			bad("%s: resources.max_job_duration must be a duration of at least 1m, such as 6h", where)
+		}
+		if r.Resources.Disk != "" && !sizeRE.MatchString(r.Resources.Disk) {
+			bad("%s: resources.disk must look like 20g", where)
 		}
 	}
 	return errors.Join(errs...)

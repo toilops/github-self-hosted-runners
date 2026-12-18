@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -46,6 +47,43 @@ type APIError struct {
 	Method, Path string
 	Status       int
 	Message      string
+	// RetryAfter is set when GitHub rate-limited the request: how long to
+	// wait before trying again.
+	RetryAfter time.Duration
+}
+
+// RateLimited reports whether err is a GitHub rate limit, and how long to
+// wait.
+func RateLimited(err error) (time.Duration, bool) {
+	var a *APIError
+	if errors.As(err, &a) && a.RetryAfter > 0 {
+		return a.RetryAfter, true
+	}
+	return 0, false
+}
+
+// rateLimitWait reads GitHub's rate limit headers. Primary limits are a 403
+// or 429 with X-RateLimit-Remaining: 0; secondary limits carry Retry-After
+// or say so in the message.
+func rateLimitWait(resp *http.Response, message string, now time.Time) time.Duration {
+	if resp.StatusCode != http.StatusForbidden && resp.StatusCode != http.StatusTooManyRequests {
+		return 0
+	}
+	if s := resp.Header.Get("Retry-After"); s != "" {
+		if n, err := strconv.Atoi(s); err == nil && n >= 0 {
+			return max(time.Duration(n)*time.Second, time.Second)
+		}
+	}
+	if resp.Header.Get("X-RateLimit-Remaining") == "0" {
+		if n, err := strconv.ParseInt(resp.Header.Get("X-RateLimit-Reset"), 10, 64); err == nil {
+			return max(time.Unix(n, 0).Sub(now), time.Second)
+		}
+		return time.Minute
+	}
+	if resp.StatusCode == http.StatusTooManyRequests || strings.Contains(strings.ToLower(message), "rate limit") {
+		return time.Minute
+	}
+	return 0
 }
 
 func (e *APIError) Error() string {
@@ -126,7 +164,8 @@ func (c *Client) doWith(ctx context.Context, token, method, path string, body, o
 			Message string `json:"message"`
 		}
 		_ = json.Unmarshal(data, &e)
-		return &APIError{Method: method, Path: path, Status: resp.StatusCode, Message: e.Message}
+		return &APIError{Method: method, Path: path, Status: resp.StatusCode, Message: e.Message,
+			RetryAfter: rateLimitWait(resp, e.Message, time.Now())}
 	}
 	if out != nil && len(data) > 0 {
 		if err := json.Unmarshal(data, out); err != nil {
@@ -217,28 +256,42 @@ func (c *Client) ListRunners(ctx context.Context, scope string) ([]Runner, error
 	}
 }
 
-// RunnerGroupID resolves an organization runner group by name.
-func (c *Client) RunnerGroupID(ctx context.Context, org, name string) (int64, error) {
+// RunnerGroup is an organization runner group.
+type RunnerGroup struct {
+	ID                       int64  `json:"id"`
+	Name                     string `json:"name"`
+	Visibility               string `json:"visibility"`
+	AllowsPublicRepositories bool   `json:"allows_public_repositories"`
+}
+
+// RunnerGroupByName resolves an organization runner group by name.
+func (c *Client) RunnerGroupByName(ctx context.Context, org, name string) (*RunnerGroup, error) {
 	for page := 1; ; page++ {
 		var out struct {
-			Groups []struct {
-				ID   int64  `json:"id"`
-				Name string `json:"name"`
-			} `json:"runner_groups"`
+			Groups []RunnerGroup `json:"runner_groups"`
 		}
 		path := fmt.Sprintf("/orgs/%s/actions/runner-groups?per_page=100&page=%d", url.PathEscape(org), page)
 		if err := c.do(ctx, http.MethodGet, path, nil, &out); err != nil {
-			return 0, err
+			return nil, err
 		}
 		for _, g := range out.Groups {
 			if strings.EqualFold(g.Name, name) {
-				return g.ID, nil
+				return &g, nil
 			}
 		}
 		if len(out.Groups) < 100 {
-			return 0, fmt.Errorf("organization %s has no runner group named %q", org, name)
+			return nil, fmt.Errorf("organization %s has no runner group named %q", org, name)
 		}
 	}
+}
+
+// RunnerGroupByID fetches one organization runner group.
+func (c *Client) RunnerGroupByID(ctx context.Context, org string, id int64) (*RunnerGroup, error) {
+	var g RunnerGroup
+	if err := c.do(ctx, http.MethodGet, fmt.Sprintf("/orgs/%s/actions/runner-groups/%d", url.PathEscape(org), id), nil, &g); err != nil {
+		return nil, err
+	}
+	return &g, nil
 }
 
 // RepoIsPrivate reports whether a repository is private or internal.
@@ -253,6 +306,23 @@ func (c *Client) RepoIsPrivate(ctx context.Context, repo string) (bool, error) {
 	return out.Private || out.Visibility == "internal", nil
 }
 
+// Release is a GitHub release.
+type Release struct {
+	TagName     string    `json:"tag_name"`
+	Draft       bool      `json:"draft"`
+	Prerelease  bool      `json:"prerelease"`
+	PublishedAt time.Time `json:"published_at"`
+}
+
+// ReleaseByTag fetches a release of owner/repo by tag.
+func (c *Client) ReleaseByTag(ctx context.Context, repo, tag string) (*Release, error) {
+	var r Release
+	if err := c.do(ctx, http.MethodGet, "/repos/"+repo+"/releases/tags/"+url.PathEscape(tag), nil, &r); err != nil {
+		return nil, err
+	}
+	return &r, nil
+}
+
 // AppTokenSource mints and caches GitHub App installation tokens.
 type AppTokenSource struct {
 	client         *Client
@@ -260,6 +330,9 @@ type AppTokenSource struct {
 	installationID int64
 	key            *rsa.PrivateKey
 	now            func() time.Time
+	// scope narrows each token to these repositories and permissions, so a
+	// leaked token can do no more than manage runners where ghsr needs to.
+	scope *TokenScope
 
 	mu      sync.Mutex
 	token   string
@@ -282,9 +355,27 @@ func NewAppTokenSource(apiURL string, appID, installationID int64, keyPEM []byte
 	}, nil
 }
 
-// ForInstallation returns a source for another installation of the same App.
-func (s *AppTokenSource) ForInstallation(id int64) *AppTokenSource {
-	return &AppTokenSource{client: s.client, appID: s.appID, installationID: id, key: s.key, now: s.now}
+// TokenScope is the body of an installation token request.
+type TokenScope struct {
+	Repositories []string          `json:"repositories,omitempty"`
+	Permissions  map[string]string `json:"permissions"`
+}
+
+// ScopeForRepo is the least a token needs to manage one repository's runners.
+func ScopeForRepo(repo string) *TokenScope {
+	_, name, _ := strings.Cut(repo, "/")
+	return &TokenScope{Repositories: []string{name}, Permissions: map[string]string{"administration": "write", "metadata": "read"}}
+}
+
+// ScopeForOrg is the least a token needs to manage an organization's runners.
+func ScopeForOrg() *TokenScope {
+	return &TokenScope{Permissions: map[string]string{"organization_self_hosted_runners": "write"}}
+}
+
+// Scoped returns a source for an installation of the same App whose tokens
+// are limited to scope.
+func (s *AppTokenSource) Scoped(installationID int64, scope *TokenScope) *AppTokenSource {
+	return &AppTokenSource{client: s.client, appID: s.appID, installationID: installationID, key: s.key, now: s.now, scope: scope}
 }
 
 // ParsePrivateKey reads an RSA private key in PKCS#1 or PKCS#8 PEM.
@@ -355,7 +446,11 @@ func (s *AppTokenSource) Token(ctx context.Context) (string, error) {
 			case <-time.After(time.Duration(attempt) * 2 * time.Second):
 			}
 		}
-		lastErr = s.client.doWith(ctx, jwt, http.MethodPost, path, nil, &out)
+		var body any
+		if s.scope != nil {
+			body = s.scope
+		}
+		lastErr = s.client.doWith(ctx, jwt, http.MethodPost, path, body, &out)
 		var apiErr *APIError
 		if lastErr == nil || (errors.As(lastErr, &apiErr) && apiErr.Status < 500) {
 			break // success, or a 4xx that retrying won't fix

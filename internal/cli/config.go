@@ -11,6 +11,7 @@ import (
 
 	"github.com/spf13/cobra"
 	"github.com/toilops/github-self-hosted-runners/internal/config"
+	"go.yaml.in/yaml/v3"
 )
 
 type initOpts struct {
@@ -26,50 +27,54 @@ type initOpts struct {
 	force          bool
 }
 
-var starter = template.Must(template.New("config").Parse(`# ghsr configuration. Reference: https://github.com/toilops/github-self-hosted-runners#configuration
+var starter = template.Must(template.New("config").Funcs(template.FuncMap{"q": yamlQuote}).Parse(`# ghsr configuration. Reference: https://github.com/toilops/github-self-hosted-runners#configuration
 auth:
 {{- if .AppID }}
   # GitHub App (recommended): short-lived tokens, scoped to where it is installed.
   github_app:
     app_id: {{ .AppID }}
     installation_id: {{ .InstallationID }}
-    private_key_file: {{ .KeyFile }}   # chmod 600
+    private_key_file: {{ q .KeyFile }}   # chmod 600
 {{- else }}
   # Fine-grained personal access token. A GitHub App is better for
   # long-running hosts: see the README, "Credentials".
   token:
 {{- if .TokenEnv }}
-    env: {{ .TokenEnv }}
+    env: {{ q .TokenEnv }}
 {{- else }}
-    file: {{ .TokenFile }}   # chmod 600
+    file: {{ q .TokenFile }}   # chmod 600
 {{- end }}
 {{- end }}
 
 image:
   # How often ghsr up checks for a new actions/runner release: off, daily, weekly.
+  # A release is adopted once it is min_age old.
   auto_update: daily
+  min_age: 72h
   # Your own layers on top of the ghsr image (Node, Terraform, browsers...):
   # extra: ./runner.Dockerfile
 
 network:
-  # Linux only: block jobs from your LAN, the host and cloud metadata.
+  # Block jobs from your LAN, this host, cloud metadata and IPv6. If it can't
+  # be enforced, ghsr refuses to start; false runs jobs without it.
   firewall: true
   # LAN DNS resolvers jobs may use, if this host resolves through one.
   allow_dns: []
 
 runners:
-  - name: {{ .Name }}
+  - name: {{ q .Name }}
 {{- if .Org }}
-    organization: {{ .Org }}
+    organization: {{ q .Org }}
     runner_group: Default
 {{- else }}
-    repository: {{ .Repo }}
+    repository: {{ q .Repo }}
 {{- end }}
     labels: [{{ .Labels }}]
     count: {{ .Count }}
     resources:
       cpus: 2
       memory: 4g
+      max_job_duration: 6h
 `))
 
 func (a *app) configCmd() *cobra.Command {
@@ -102,7 +107,7 @@ func (a *app) configCmd() *cobra.Command {
 
 	check := &cobra.Command{
 		Use:   "check",
-		Short: "Validate the config and test the credential against GitHub",
+		Short: "Validate the config, test the credential against GitHub and check Docker",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			c, err := a.loadConfig()
@@ -124,8 +129,13 @@ func (a *app) configCmd() *cobra.Command {
 					continue
 				}
 				if r.Organization != "" {
-					if _, err := gh.RunnerGroupID(ctx, r.Organization, r.RunnerGroup); err != nil {
+					g, err := gh.RunnerGroupByName(ctx, r.Organization, r.RunnerGroup)
+					if err != nil {
 						errs = append(errs, fmt.Errorf("runner %q: %w", r.Name, err))
+						continue
+					}
+					if g.AllowsPublicRepositories && !r.AllowPublic {
+						errs = append(errs, fmt.Errorf("runner %q: runner group %q allows public repositories; ghsr up will refuse it unless you turn that off or set allow_public: true", r.Name, g.Name))
 						continue
 					}
 				} else if private, err := gh.RepoIsPrivate(ctx, r.Repository); err == nil && !private && !r.AllowPublic {
@@ -133,6 +143,22 @@ func (a *app) configCmd() *cobra.Command {
 					continue
 				}
 				fmt.Fprintf(a.out, "runner %q: can manage runners in %s\n", r.Name, r.Scope())
+			}
+			info, err := a.docker.Info(ctx)
+			if err != nil {
+				errs = append(errs, err)
+			} else if _, err := info.RunnerArch(); err != nil {
+				errs = append(errs, err)
+			} else {
+				fmt.Fprintf(a.out, "docker: %s %s (%s)\n", info.OperatingSystem, info.ServerVersion, info.Architecture)
+			}
+			if v, err := a.images(c).CurrentVersion(ctx); err == nil && v != "" {
+				fmt.Fprintf(a.out, "image: runner %s built\n", v)
+			} else if err == nil {
+				fmt.Fprintln(a.out, "image: not built yet; ghsr up builds it (a few minutes)")
+			}
+			if !c.Network.FirewallEnabled() {
+				fmt.Fprintln(a.out, "firewall: OFF (jobs can reach your LAN); ghsr up checks it can be applied when on")
 			}
 			return errors.Join(errs...)
 		},
@@ -174,8 +200,26 @@ func (a *app) configInit(o initOpts) error {
 	var labels []string
 	for _, l := range strings.Split(o.labels, ",") {
 		if l = strings.TrimSpace(l); l != "" {
-			labels = append(labels, l)
+			labels = append(labels, yamlQuote(l))
 		}
+	}
+	if len(labels) == 0 {
+		labels = []string{yamlQuote(o.name)}
+	}
+	// Paths are written absolute: in the config they would otherwise
+	// resolve against the config's directory, not where you ran this.
+	for _, p := range []*string{&o.keyFile, &o.tokenFile} {
+		if *p == "" {
+			continue
+		}
+		abs, err := filepath.Abs(*p)
+		if err != nil {
+			return err
+		}
+		if _, err := os.Stat(abs); err != nil {
+			return usageError{fmt.Errorf("credential file: %w", err)}
+		}
+		*p = abs
 	}
 	var buf strings.Builder
 	if err := starter.Execute(&buf, map[string]any{
@@ -199,4 +243,11 @@ func (a *app) configInit(o initOpts) error {
 	}
 	fmt.Fprintf(a.out, "wrote %s\nnext: ghsr config check, then ghsr up\n", a.configPath)
 	return nil
+}
+
+// yamlQuote renders s as a YAML scalar that is always parsed as the
+// string s (paths with ':', '#' or spaces included).
+func yamlQuote(s string) string {
+	b, _ := yaml.Marshal(s)
+	return strings.TrimSpace(string(b))
 }

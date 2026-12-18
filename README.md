@@ -3,11 +3,11 @@
 `ghsr` is a single binary that turns any machine with Docker into a set of
 hardened, ephemeral GitHub Actions runners. Every job gets a brand-new
 container that is deleted when the job ends, registered just in time from
-the host, running as an unprivileged user with no capabilities and (on
-Linux) no route to your LAN, the host or cloud metadata.
+the host, running as an unprivileged user with no capabilities and no route to
+your LAN, the host, cloud metadata or IPv6.
 
 ```sh
-ghsr config init --repo you/app --token-file ~/.config/ghsr/token
+ghsr config init --repo you/app --app-id 123456 --installation-id 7890123 --key ~/.config/ghsr/app.pem
 ghsr up
 ```
 
@@ -34,10 +34,11 @@ runners.
  │ ghsr up                                                              │
  │   holds the GitHub App key / PAT (never leaves the host)             │
  │   per runner slot, forever:                                          │
- │     1. firewall rules for the runner network (Linux)                 │
+ │     1. start a network holder and load its firewall rules            │
  │     2. POST generate-jitconfig ─────────────────────► GitHub API      │
- │     3. docker run --rm ghsr/runner:current  (JIT config via env)     │
- │          uid 1001 · cap-drop ALL · no-new-privileges · no sudo       │
+ │     3. docker run localhost/ghsr-runner (JIT config via env)         │
+ │          in the holder's network · uid 1001 · cap-drop ALL           │
+ │          no-new-privileges · no sudo · time and memory limits        │
  │          runs exactly one job, then the container is gone            │
  │     4. deregister if it stopped before finishing a job               │
  │   daily: newer actions/runner? rebuild image; next jobs use it       │
@@ -47,13 +48,16 @@ runners.
 The important property: **the long-lived credential never enters a
 container.** `ghsr` asks GitHub for a just-in-time runner configuration
 that is good for one job on one ephemeral runner, and hands the container
-only that. A job that compromises its container gets a runner that is about
+only that. With a GitHub App, the tokens ghsr mints are further limited to
+the one repository (or the runner permission alone) each pool needs. A job that compromises its container gets a runner that is about
 to disappear, not the key that can register more.
 
 ## Quick start
 
-You need Docker and a credential that can manage runners
-([Credentials](#credentials)).
+You need Docker, a user that can run `docker` (no root needed), and a
+credential that can manage runners ([Credentials](#credentials)). The
+repository must be private, or the organization runner group must not
+allow public repositories ([why](#public-repositories)).
 
 1. **Install ghsr.** Download the archive for your OS and architecture from
    the [releases](https://github.com/toilops/github-self-hosted-runners/releases)
@@ -67,14 +71,15 @@ You need Docker and a credential that can manage runners
 
    ```sh
    # GitHub App (recommended)
-   ghsr config init --repo you/app --labels fast \
+   ghsr config init --repo you/app --labels app \
      --app-id 123456 --installation-id 7890123 --key ~/.config/ghsr/app.pem
 
    # or a fine-grained PAT, for an organization
-   ghsr config init --org your-org --token-file ~/.config/ghsr/token
+   ghsr config init --org your-org --labels your-org --token-file ~/.config/ghsr/token
    ```
 
-   This writes `~/.config/ghsr/config.yaml`. Check it reaches GitHub:
+   This writes `~/.config/ghsr/config.yaml`. Check it reaches GitHub and
+   Docker:
 
    ```sh
    ghsr config check
@@ -83,17 +88,18 @@ You need Docker and a credential that can manage runners
 3. **Start it.**
 
    ```sh
-   ghsr up          # Linux: sudo ghsr up, for the egress firewall
+   ghsr up
    ```
 
    The first start builds the runner image (a few minutes). Then the runners
    appear under *Settings → Actions → Runners* and pick up jobs with:
 
    ```yaml
-   runs-on: [self-hosted, linux, fast]
+   runs-on: [self-hosted, app]
    ```
 
    Ctrl-C cancels running jobs gracefully and removes the registrations.
+   Only one `ghsr up` runs per config file.
 
 ## Credentials
 
@@ -104,8 +110,14 @@ ghsr needs permission to register runners where they serve:
 | a repository | Repository → **Administration: Read and write** |
 | an organization | Organization → **Self-hosted runners: Read and write** |
 
-**GitHub App (recommended).** Tokens last an hour and are scoped to where
-the App is installed.
+Repository *Administration* is a powerful permission (it can change
+settings and delete the repository); it is the only one GitHub offers for
+repository runners. That is why ghsr keeps the credential on the host, and
+why a GitHub App is the better choice: ghsr asks GitHub for installation
+tokens limited to one repository and to the runner permissions, each valid
+for an hour.
+
+**GitHub App (recommended).**
 
 1. *Settings → Developer settings → GitHub Apps → New GitHub App*
    (organization settings for an org-owned App). Untick *Webhook → Active*.
@@ -118,18 +130,22 @@ the App is installed.
 One App can serve several accounts: give a runner its own
 `installation_id` when it lives on a different account from the default.
 
-**Fine-grained personal access token.** Quicker to set up; it lives as long
-as you let it. Create one at
+**Fine-grained personal access token.** Quicker to set up, but it lives as
+long as you let it and carries every permission you gave it on every
+repository you chose. Create one at
 <https://github.com/settings/personal-access-tokens/new?name=ghsr&administration=write>,
 choose the resource owner and repositories, check the permission from the
 table, and set an expiry. Save it to a file with `chmod 600`, or point
-`auth.token.env` at an environment variable.
+`auth.token.env` at an environment variable (ghsr removes it from its own
+environment once read, so `docker` never inherits it).
 
 ## Configuration
 
 `~/.config/ghsr/config.yaml` by default (`$XDG_CONFIG_HOME` is honoured);
-`-c` or `$GHSR_CONFIG` to use another. Relative paths inside resolve against
-the file's directory. Every setting, with defaults, is in
+`/etc/ghsr/config.yaml` when running as root; `-c` or `$GHSR_CONFIG` to use
+another. Relative paths inside resolve against the file's directory. ghsr
+refuses a config file, or a directory holding one, that other users can
+write. Every setting, with defaults, is in
 [examples/config.yaml](examples/config.yaml). In short:
 
 ```yaml
@@ -138,26 +154,36 @@ auth:
 
 image:
   auto_update: daily       # off | daily | weekly
+  min_age: 72h             # adopt a runner release once it is this old
   extra: node.Dockerfile   # optional, see "Adding tools to the image"
 
 network:
-  firewall: true           # Linux only
+  firewall: true           # refuse to start if it can't be enforced
   allow_dns: []            # LAN resolvers, if the host uses one
 
 runners:
   - name: app
     repository: you/app
-    labels: [fast]
+    labels: [app]          # at least one label of your own
     count: 2               # runners waiting for jobs at once
+    resources: {cpus: 2, memory: 4g, max_job_duration: 6h}
   - name: org
     organization: your-org
-    runner_group: Default
+    runner_group: ghsr     # a group limited to the repositories it serves
+    labels: [your-org-ghsr]
 ```
 
 Unknown keys are errors, so a typo doesn't quietly fall back to a default.
-ghsr refuses to serve a **public** repository unless the runner sets
-`allow_public: true`: anyone who can open a pull request could run code on
-your machine.
+Each pool needs a label of its own, so a workflow that asks only for
+`self-hosted` doesn't land on it by accident.
+
+### Public repositories
+
+ghsr refuses to serve a **public** repository, or an organization runner
+group that allows public repositories, unless the runner sets
+`allow_public: true`: anyone who can open a pull request from a fork could
+run code on your machine. It checks at start and every five minutes, and
+stops a pool whose repository or group becomes public.
 
 ## Keeping the image current
 
@@ -168,18 +194,27 @@ Runner Controller uses), pinned by digest.
 - `ghsr up` checks for a newer runner release at start and then daily (or
   weekly, per `image.auto_update`). When there is one it rebuilds and the
   **next job of every runner starts from the new image**. Running jobs
-  finish on the old one; nothing restarts.
+  finish on the old one; nothing restarts. Old images are pruned after a
+  successful build.
+- A version is adopted only when its image is published on ghcr.io, it is
+  a full (not pre-) release on
+  [actions/runner](https://github.com/actions/runner/releases), it is at
+  least `image.min_age` old (default 72h), and it has the same major
+  version. A new major version is reported, not applied.
+- If a build fails (registry down, network), ghsr keeps running jobs on the
+  image it has and retries in an hour.
 - `ghsr image update` does the same check on demand; `ghsr image prune`
   removes old versions.
-- `image.runner_version: 2.339.1` pins a version and turns updates off.
+- `image.runner_version: 2.339.0` pins a version and turns updates off.
 
 Staying current matters: GitHub stops sending jobs to self-hosted runners
 that fall too far behind, and an outdated image makes the runner download
 and self-update at the start of every job.
 
-Versions come from the image registry, not the releases page, so ghsr only
-moves to a version once its image is published. A new ghsr release also
-ships a newer default.
+The image is tagged `localhost/ghsr-runner`, a name Docker can never pull
+from a registry, and ghsr runs jobs by image ID with `--pull=never`, so a
+look-alike image on Docker Hub can't stand in for it. A new ghsr release
+also ships a newer pinned default.
 
 ## Adding tools to the image
 
@@ -213,11 +248,19 @@ What a job **can't** do:
 - **Leave anything behind.** Each job is a new container from the image,
   with no volumes; the next job starts clean. The tool cache is in the
   image, not a shared volume.
-- **Reach the LAN, the host or cloud metadata** (Linux). Before every job
-  ghsr makes sure `DOCKER-USER` rules drop traffic from the runner network
-  to `10/8`, `172.16/12`, `192.168/16`, `100.64/10` (CGNAT, Tailscale),
-  `169.254/16` (including `169.254.169.254`), and new connections to the
-  host itself. Internet access is allowed.
+- **Reach the LAN, the host, cloud metadata or IPv6.** Each job runs in
+  the network namespace of a small holder container, and before the job
+  starts ghsr loads iptables rules into that namespace (through a
+  short-lived helper with only `NET_ADMIN`). They reject `10/8`,
+  `172.16/12`, `192.168/16`, `100.64/10` (CGNAT, Tailscale), `169.254/16`
+  (including `169.254.169.254`), the other reserved ranges, the Docker
+  gateway (the host) and anything in `network.block`; IPv6 is dropped.
+  DNS goes only to Docker's resolver and `network.allow_dns`. Internet
+  access is allowed. The job itself has no capabilities, so it can't
+  change the rules.
+- **Run forever or fill the host.** `max_job_duration` (default 6h) stops
+  a container; memory includes swap; PIDs are limited; `disk` caps the
+  writable layer where the storage driver supports it.
 - **Talk to other runners.** Each pool has its own network with
   inter-container traffic disabled.
 - **Use Docker.** No socket is mounted. (Docker-in-Docker for trusted jobs
@@ -227,22 +270,30 @@ What a job **can** do: use CPU, memory and PIDs up to the per-runner limits,
 reach the internet, and read its own JIT runner config (every runner works
 this way; it is good for this one ephemeral runner only).
 
-**The firewall needs a Linux host running Docker natively, as root.** With
-Docker Desktop, OrbStack or Colima (macOS, or Linux with Desktop) the
-containers run inside a VM that host firewall rules can't reach, so ghsr
-warns that jobs can reach your LAN. That is fine for your own repositories
-on a laptop; for anything running other people's code, use a dedicated
-Linux VM. Rootless Docker is in the same position. On AWS, also set the
-instance's IMDSv2 hop limit to 1.
+The rules live inside the job's own network namespace, so they work the
+same with Docker Engine on Linux, Docker Desktop, OrbStack, Colima and
+rootless Docker, and ghsr needs no root on the host. ghsr checks the rules
+load before it registers any runner; if they don't, it refuses to start
+(set `network.firewall: false` to run without them, for example for your
+own private repositories on a laptop). On AWS, also set the instance's
+IMDSv2 hop limit to 1.
 
-You are responsible for the host: a dedicated machine or VM, OS updates, and
-rotating a PAT if you use one.
+You are responsible for the host: a dedicated machine or VM, OS updates,
+and rotating a PAT if you use one. Anyone in the `docker` group is root on
+the host in all but name, so run ghsr as a dedicated user and keep that
+group small.
 
 ## Running at boot
 
 `ghsr service install` is next on the roadmap. Until then:
 
-**Linux (systemd)**, as root with the config at `/etc/ghsr/config.yaml`:
+**Linux (systemd)**, as a dedicated user in the `docker` group, with the
+config in its home directory:
+
+```sh
+sudo useradd --system --create-home --groups docker ghsr
+sudo -u ghsr ghsr config init ...   # writes ~ghsr/.config/ghsr/config.yaml
+```
 
 ```ini
 # /etc/systemd/system/ghsr.service
@@ -253,7 +304,8 @@ After=docker.service network-online.target
 Wants=network-online.target
 
 [Service]
-ExecStart=/usr/local/bin/ghsr up -c /etc/ghsr/config.yaml
+User=ghsr
+ExecStart=/usr/local/bin/ghsr up
 Restart=always
 RestartSec=10
 # Long enough for running jobs to be cancelled and deregistered.
@@ -269,18 +321,41 @@ sudo systemctl daemon-reload && sudo systemctl enable --now ghsr
 journalctl -u ghsr -f
 ```
 
-**macOS (launchd):** a LaunchAgent that runs `ghsr up` with
-`KeepAlive` set, so it starts at login once Docker Desktop is up.
+**macOS (launchd):** a LaunchAgent, so it starts at login. `ghsr up`
+exits if Docker isn't running yet, and `KeepAlive` restarts it until
+Docker Desktop is up.
+
+```xml
+<!-- ~/Library/LaunchAgents/dev.ghsr.plist -->
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>dev.ghsr</string>
+  <key>ProgramArguments</key>
+  <array><string>/usr/local/bin/ghsr</string><string>up</string></array>
+  <key>EnvironmentVariables</key>
+  <dict><key>PATH</key><string>/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin</string></dict>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>30</integer>
+  <key>StandardErrorPath</key><string>/tmp/ghsr.log</string>
+</dict>
+</plist>
+```
+
+```sh
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.ghsr.plist
+```
 
 ## Commands
 
 | Command | What it does |
 |---|---|
 | `ghsr config init` | Write a starter config (`--repo` or `--org`, plus a credential). |
-| `ghsr config check` | Validate the config and test the credential against every runner's scope. |
+| `ghsr config check` | Validate the config, test the credential against every runner's scope, check public-repository safety and Docker. |
 | `ghsr up` | Build the image if needed, keep every pool's runners waiting for jobs, update the image on schedule. |
-| `ghsr status` | Image version and the job containers running now. |
-| `ghsr down` | Stop job containers, remove their registrations, networks and firewall rules (after a crash; Ctrl-C on `up` already cleans up). |
+| `ghsr status` | Image version and digest, firewall mode and the job containers running now. |
+| `ghsr down` | Stop this config's job containers and remove their registrations and networks (after a crash; Ctrl-C on `up` already cleans up, and `up` clears leftovers at start). |
 | `ghsr image build` | Build now (`--runner-version` for a specific one). |
 | `ghsr image update` | Rebuild if a newer runner is out. |
 | `ghsr image prune` | Remove old images. |
@@ -289,16 +364,16 @@ journalctl -u ghsr -f
 ## Development
 
 ```sh
-go test ./...                                      # unit tests
-go test -c -tags e2e -o /tmp/ghsr.e2e ./internal/supervisor/ \
-  && (cd internal/supervisor && sudo /tmp/ghsr.e2e -test.v)   # real Docker + iptables
+go test ./...                                   # unit tests
+go test -tags e2e -v ./internal/supervisor/     # real Docker, no root needed
 ```
 
 The end-to-end test builds the embedded Dockerfile on a stand-in base image
 whose `run.sh` reports what a job can see (uid, capabilities, sudo, files
-from the previous job, whether the LAN and metadata are reachable), runs
-jobs through the supervisor against a fake GitHub, and checks a graceful
-stop deregisters the runner. CI runs it on every pull request, plus a build
+from the previous job, whether the LAN, the host, metadata and IPv6 are
+reachable, whether DNS works and whether it can change the firewall), runs
+two runners through the supervisor against a fake GitHub, and checks a
+graceful stop deregisters them. CI runs it on every pull request, plus a build
 of the real image.
 
 Roadmap: `ghsr service install` (systemd and launchd), a guided `ghsr init`

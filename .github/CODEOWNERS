@@ -1,0 +1,5 @@
+# Changes to how ghsr is built, released or what goes into the runner image
+# need the maintainer's review.
+/.github/                 @BondAnthony
+/.goreleaser.yaml         @BondAnthony
+/internal/image/assets/   @BondAnthony

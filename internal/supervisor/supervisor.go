@@ -4,6 +4,7 @@
 package supervisor
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -12,6 +13,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,55 +22,65 @@ import (
 	"github.com/toilops/github-self-hosted-runners/internal/config"
 	"github.com/toilops/github-self-hosted-runners/internal/docker"
 	"github.com/toilops/github-self-hosted-runners/internal/github"
+	"github.com/toilops/github-self-hosted-runners/internal/image"
 )
 
 // GitHub is the API surface the supervisor uses.
 type GitHub interface {
 	GenerateJITConfig(ctx context.Context, scope string, r github.JITRequest) (*github.JITRunner, error)
 	DeleteRunner(ctx context.Context, scope string, id int64) error
-	RunnerGroupID(ctx context.Context, org, name string) (int64, error)
+	ListRunners(ctx context.Context, scope string) ([]github.Runner, error)
+	RunnerGroupByName(ctx context.Context, org, name string) (*github.RunnerGroup, error)
+	RunnerGroupByID(ctx context.Context, org string, id int64) (*github.RunnerGroup, error)
 	RepoIsPrivate(ctx context.Context, repo string) (bool, error)
 }
 
 // Docker is the container surface the supervisor uses.
 type Docker interface {
-	EnsureNetwork(ctx context.Context, name, runner string) (string, error)
-	Run(ctx context.Context, s docker.RunSpec, out io.Writer) (int, error)
+	EnsureNetwork(ctx context.Context, name, runner string) (docker.Network, error)
+	Run(ctx context.Context, s docker.RunSpec, out io.Writer) (docker.Result, error)
+	ListManaged(ctx context.Context) ([]docker.Container, error)
 	RemoveForce(ctx context.Context, name string)
 }
 
-// Firewall applies egress rules to a runner network.
+// Firewall confines one job's network namespace.
 type Firewall interface {
-	Apply(ctx context.Context, subnet string, allowDNS []string) error
+	Secure(ctx context.Context, holder, image, network, gateway string, labels map[string]string) (jobNetwork string, cleanup func(), err error)
 }
 
 // Images keeps the runner image current.
 type Images interface {
 	Current() string
-	Latest(ctx context.Context) (string, error)
+	Resolve(ctx context.Context) (string, error)
+	CurrentVersion(ctx context.Context) (string, error)
+	Latest(ctx context.Context, current string) (image.Candidate, error)
 	Ensure(ctx context.Context, version string) (bool, error)
+	Prune(ctx context.Context) ([]string, error)
 }
 
 // Supervisor runs every runner pool in a config.
 type Supervisor struct {
 	Config *config.Config
-	// GitHubFor returns the API client for a runner (App installations can
-	// differ per runner).
+	// GitHubFor returns the API client for a runner (App tokens are scoped
+	// per runner).
 	GitHubFor func(r config.Runner) GitHub
 	Docker    Docker
-	Firewall  Firewall // nil when the firewall is off or unavailable
+	Firewall  Firewall // nil only when network.firewall is false
 	Images    Images
 	Arch      string // x64 or arm64
+	// Owner identifies this ghsr installation; it labels every container so
+	// leftovers from a crash can be told apart from another instance's.
+	Owner     string
 	Log       *slog.Logger
-	// JobOutput receives each container's output, prefixed by runner name.
-	JobOutput io.Writer
+	JobOutput io.Writer // each container's output, prefixed by its name
 
-	// Backoff after a failed registration or container start. Tests shorten it.
-	Backoff time.Duration
-	// UpdateEvery overrides the auto-update interval (tests).
-	UpdateEvery time.Duration
-	// Version picked at startup when auto-update is on.
+	// Version is the runner version to make sure is built at startup.
 	Version string
+	// Backoff after a failed job start. Tests shorten it.
+	Backoff time.Duration
+	// UpdateEvery and RecheckEvery override the timers (tests).
+	UpdateEvery  time.Duration
+	RecheckEvery time.Duration
 }
 
 // NetworkName is the Docker network for a runner pool.
@@ -79,9 +91,13 @@ type pool struct {
 	gh      GitHub
 	groupID int64
 	labels  []string
-	network string
-	subnet  string
+	network docker.Network
+	name    string // network name
 }
+
+// ErrUnsafe means a pool would serve public repositories without
+// allow_public.
+var ErrUnsafe = errors.New("unsafe to serve")
 
 // Run prepares every pool, then runs until ctx is cancelled. On return all
 // containers are stopped and their registrations removed.
@@ -89,10 +105,20 @@ func (s *Supervisor) Run(ctx context.Context) error {
 	if s.Backoff == 0 {
 		s.Backoff = 10 * time.Second
 	}
+	if err := s.cleanLeftovers(ctx); err != nil {
+		return err
+	}
 	if s.Version != "" {
 		if _, err := s.Images.Ensure(ctx, s.Version); err != nil {
-			return err
+			cur, cerr := s.Images.CurrentVersion(ctx)
+			if cerr != nil || cur == "" {
+				return err
+			}
+			s.Log.Error("building the runner image failed; keeping the current one", "current", cur, "wanted", s.Version, "err", err)
 		}
+	}
+	if _, err := s.Images.Resolve(ctx); err != nil {
+		return err
 	}
 
 	var pools []*pool
@@ -103,25 +129,69 @@ func (s *Supervisor) Run(ctx context.Context) error {
 		}
 		pools = append(pools, p)
 	}
+	if err := s.preflight(ctx, pools[0]); err != nil {
+		return err
+	}
 
 	var wg sync.WaitGroup
 	for _, p := range pools {
+		pctx, stop := context.WithCancel(ctx)
+		wg.Go(func() {
+			defer stop()
+			s.watch(pctx, p, stop)
+		})
 		for i := 1; i <= p.runner.Count; i++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				s.slot(ctx, p, i)
-			}()
+			wg.Go(func() { s.slot(pctx, p, i) })
 		}
 	}
 	if every := s.updateInterval(); every > 0 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			s.autoUpdate(ctx, every)
-		}()
+		wg.Go(func() { s.autoUpdate(ctx, every) })
 	}
 	wg.Wait()
+	return nil
+}
+
+// cleanLeftovers removes containers a crashed run of this installation left
+// behind, and refuses to start if another installation runs pools with the
+// same names on this Docker (their container names would collide).
+func (s *Supervisor) cleanLeftovers(ctx context.Context) error {
+	cs, err := s.Docker.ListManaged(ctx)
+	if err != nil {
+		return err
+	}
+	ours := map[string]bool{}
+	for _, r := range s.Config.Runners {
+		ours[r.Name] = true
+	}
+	for _, c := range cs {
+		switch {
+		case c.Labels[docker.LabelOwner] == s.Owner:
+			s.Log.Info("removing a container left by an earlier run", "container", c.Name)
+			s.Docker.RemoveForce(ctx, c.Name)
+		case ours[c.Labels[docker.LabelRunner]]:
+			return fmt.Errorf("container %s for runner %q belongs to another ghsr instance on this Docker; stop that one first (or rename this runner)", c.Name, c.Labels[docker.LabelRunner])
+		}
+	}
+	return nil
+}
+
+// preflight proves the firewall works on this Docker before any job runs:
+// a firewall that can't be enforced stops ghsr rather than letting jobs run
+// unfiltered.
+func (s *Supervisor) preflight(ctx context.Context, p *pool) error {
+	if s.Firewall == nil {
+		s.Log.Warn("egress firewall is OFF (network.firewall: false): jobs can reach your LAN, this host and cloud metadata")
+		return nil
+	}
+	img, err := s.Images.Resolve(ctx)
+	if err != nil {
+		return err
+	}
+	_, cleanup, err := s.Firewall.Secure(ctx, "ghsr-"+p.runner.Name+"-preflight", img, p.name, p.network.Gateway, s.labels(p, "net"))
+	if err != nil {
+		return fmt.Errorf("the egress firewall can't be applied on this Docker, so ghsr won't start: %w\nset network.firewall: false to run jobs without it (they can then reach your LAN)", err)
+	}
+	cleanup()
 	return nil
 }
 
@@ -140,29 +210,98 @@ func (s *Supervisor) updateInterval() time.Duration {
 
 func (s *Supervisor) prepare(ctx context.Context, r config.Runner) (*pool, error) {
 	gh := s.GitHubFor(r)
-	p := &pool{runner: r, gh: gh, groupID: 1, network: NetworkName(r.Name)}
-	if r.Repository != "" {
-		private, err := gh.RepoIsPrivate(ctx, r.Repository)
-		if err != nil {
-			return nil, fmt.Errorf("checking %s: %w", r.Repository, err)
-		}
-		if !private && !r.AllowPublic {
-			return nil, fmt.Errorf("%s is public: a pull request from a fork could run code on this machine. Set allow_public: true only if you understand that", r.Repository)
-		}
-	} else {
-		id, err := gh.RunnerGroupID(ctx, r.Organization, r.RunnerGroup)
+	p := &pool{runner: r, gh: gh, groupID: 1, name: NetworkName(r.Name)}
+	if r.Organization != "" {
+		g, err := gh.RunnerGroupByName(ctx, r.Organization, r.RunnerGroup)
 		if err != nil {
 			return nil, err
 		}
-		p.groupID = id
+		p.groupID = g.ID
+	}
+	if err := s.checkSafe(ctx, p); err != nil {
+		return nil, err
 	}
 	p.labels = Labels(s.Arch, r.Labels)
-	subnet, err := s.Docker.EnsureNetwork(ctx, p.network, r.Name)
+	n, err := s.Docker.EnsureNetwork(ctx, p.name, r.Name)
 	if err != nil {
 		return nil, err
 	}
-	p.subnet = subnet
+	p.network = n
+	s.removeOrphans(ctx, p)
 	return p, nil
+}
+
+// checkSafe refuses a pool that public repositories could send jobs to,
+// unless allow_public is set: anyone who can open a pull request could run
+// code on this machine.
+func (s *Supervisor) checkSafe(ctx context.Context, p *pool) error {
+	if p.runner.AllowPublic {
+		return nil
+	}
+	r := p.runner
+	if r.Repository != "" {
+		private, err := p.gh.RepoIsPrivate(ctx, r.Repository)
+		if err != nil {
+			return fmt.Errorf("checking %s: %w", r.Repository, err)
+		}
+		if !private {
+			return fmt.Errorf("%w: %s is public; a pull request from a fork could run code on this machine (set allow_public: true only if you accept that)", ErrUnsafe, r.Repository)
+		}
+		return nil
+	}
+	g, err := p.gh.RunnerGroupByID(ctx, r.Organization, p.groupID)
+	if err != nil {
+		return fmt.Errorf("checking runner group %q: %w", r.RunnerGroup, err)
+	}
+	if g.AllowsPublicRepositories {
+		return fmt.Errorf("%w: runner group %q in %s allows public repositories, so a pull request from a fork could run code on this machine; turn that off in the group's settings (or set allow_public: true)", ErrUnsafe, g.Name, r.Organization)
+	}
+	return nil
+}
+
+// watch re-checks a pool's visibility every few minutes and stops the pool
+// (cancelling its runners) if it became public.
+func (s *Supervisor) watch(ctx context.Context, p *pool, stop context.CancelFunc) {
+	every := s.RecheckEvery
+	if every == 0 {
+		every = 5 * time.Minute
+	}
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		err := s.checkSafe(ctx, p)
+		if errors.Is(err, ErrUnsafe) {
+			s.Log.Error("stopping runner pool", "runner", p.runner.Name, "err", err)
+			stop()
+			return
+		}
+		if err != nil && ctx.Err() == nil {
+			s.Log.Warn("could not re-check visibility", "runner", p.runner.Name, "err", err)
+		}
+	}
+}
+
+// removeOrphans deletes offline registrations of this pool left by a crash
+// (a killed ghsr can't deregister). Best effort.
+func (s *Supervisor) removeOrphans(ctx context.Context, p *pool) {
+	rs, err := p.gh.ListRunners(ctx, p.runner.Scope())
+	if err != nil {
+		s.Log.Debug("listing runners for cleanup", "err", err)
+		return
+	}
+	re := regexp.MustCompile(`^` + regexp.QuoteMeta(p.runner.Name) + `-[0-9a-f]{8}$`)
+	for _, r := range rs {
+		if r.Status == "offline" && !r.Busy && re.MatchString(r.Name) {
+			if err := p.gh.DeleteRunner(ctx, p.runner.Scope(), r.ID); err == nil {
+				s.Log.Info("removed an offline runner left by an earlier run", "runner", p.runner.Name, "name", r.Name)
+			}
+		}
+	}
 }
 
 // Labels are the runner's labels: self-hosted, linux, the architecture and
@@ -179,6 +318,16 @@ func Labels(arch string, extra []string) []string {
 	return out
 }
 
+func (s *Supervisor) labels(p *pool, role string) map[string]string {
+	return map[string]string{
+		docker.LabelManaged: "true",
+		docker.LabelOwner:   s.Owner,
+		docker.LabelRunner:  p.runner.Name,
+		docker.LabelScope:   p.runner.Scope(),
+		docker.LabelRole:    role,
+	}
+}
+
 // slot runs one runner after another until ctx is cancelled.
 func (s *Supervisor) slot(ctx context.Context, p *pool, n int) {
 	container := fmt.Sprintf("ghsr-%s-%d", p.runner.Name, n)
@@ -189,30 +338,39 @@ func (s *Supervisor) slot(ctx context.Context, p *pool, n int) {
 		if ctx.Err() != nil {
 			return
 		}
-		if err != nil {
-			failures++
-			wait := min(s.Backoff*time.Duration(1<<min(failures-1, 5)), 5*time.Minute)
-			log.Error("runner failed", "err", err, "retry_in", wait)
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(wait):
-			}
+		if err == nil {
+			failures = 0
 			continue
 		}
-		failures = 0
+		failures++
+		wait := min(s.Backoff*time.Duration(1<<min(failures-1, 5)), 5*time.Minute)
+		if d, ok := github.RateLimited(err); ok {
+			wait = min(d, time.Hour)
+		}
+		log.Error("runner failed", "err", err, "retry_in", wait)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		}
 	}
 }
 
 // once registers one runner and runs one container to completion.
 func (s *Supervisor) once(ctx context.Context, p *pool, container string, log *slog.Logger) error {
+	img, err := s.Images.Resolve(ctx)
+	if err != nil {
+		return err
+	}
+	jobNet := p.name
 	if s.Firewall != nil {
-		if err := s.Firewall.Apply(ctx, p.subnet, s.Config.Network.AllowDNS); err != nil {
+		n, cleanup, err := s.Firewall.Secure(ctx, container+"-net", img, p.name, p.network.Gateway, s.labels(p, "net"))
+		if err != nil {
 			return fmt.Errorf("firewall: %w", err)
 		}
+		defer cleanup()
+		jobNet = n
 	}
-	// A container left behind by a crash would block the name.
-	s.Docker.RemoveForce(ctx, container)
 
 	reg, err := s.register(ctx, p)
 	if err != nil {
@@ -220,45 +378,45 @@ func (s *Supervisor) once(ctx context.Context, p *pool, container string, log *s
 	}
 	log.Info("registered ephemeral runner", "name", reg.Name, "id", reg.ID, "labels", strings.Join(p.labels, ","))
 
+	labels := s.labels(p, "job")
+	labels[docker.LabelRunnerID] = strconv.FormatInt(reg.ID, 10)
+	res := p.runner.Resources
 	spec := docker.RunSpec{
-		Name:    container,
-		Image:   s.Images.Current(),
-		Network: p.network,
-		Labels: map[string]string{
-			docker.LabelManaged:  "true",
-			docker.LabelRunner:   p.runner.Name,
-			docker.LabelRunnerID: strconv.FormatInt(reg.ID, 10),
-			docker.LabelScope:    p.runner.Scope(),
-		},
-		Env:       map[string]string{"GHSR_JIT_CONFIG": reg.JITConfig},
-		CPUs:      p.runner.Resources.CPUs,
-		Memory:    p.runner.Resources.Memory,
-		TmpSize:   p.runner.Resources.TmpSize,
-		PidsLimit: p.runner.Resources.PidsLimit,
+		Name:        container,
+		Image:       img,
+		Network:     jobNet,
+		Labels:      labels,
+		Env:         map[string]string{"GHSR_JIT_CONFIG": reg.JITConfig},
+		CPUs:        res.CPUs,
+		Memory:      res.Memory,
+		TmpSize:     res.TmpSize,
+		PidsLimit:   res.PidsLimit,
+		Disk:        res.Disk,
+		MaxDuration: res.MaxJob(),
 	}
 	out := &prefixWriter{w: s.JobOutput, prefix: container + " | "}
-	code, runErr := s.Docker.Run(ctx, spec, out)
+	result, runErr := s.Docker.Run(ctx, spec, out)
 	out.Flush()
 
 	// A clean exit means the job ran and GitHub removed the ephemeral
-	// registration. Anything else (a crash, a stop before any job) may
-	// leave it behind.
-	if code != 0 || runErr != nil || ctx.Err() != nil {
+	// registration. Anything else (a crash, a stop, a timeout) may leave it.
+	if result.ExitCode != 0 || runErr != nil || result.TimedOut || ctx.Err() != nil {
 		dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		if err := p.gh.DeleteRunner(dctx, p.runner.Scope(), reg.ID); err != nil && !github.IsStatus(err, http.StatusUnprocessableEntity) {
 			log.Warn("could not remove runner registration", "id", reg.ID, "err", err)
 		}
 		cancel()
 	}
-	if runErr != nil {
+	switch {
+	case runErr != nil:
 		return fmt.Errorf("container: %w", runErr)
-	}
-	if ctx.Err() != nil {
+	case ctx.Err() != nil:
 		log.Info("stopped", "id", reg.ID)
 		return nil
-	}
-	if code != 0 {
-		return fmt.Errorf("container exited with status %d", code)
+	case result.TimedOut:
+		return fmt.Errorf("job exceeded resources.max_job_duration (%s) and was stopped", res.MaxJobDuration)
+	case result.ExitCode != 0:
+		return fmt.Errorf("container exited with status %d", result.ExitCode)
 	}
 	log.Info("job finished", "id", reg.ID)
 	return nil
@@ -266,8 +424,8 @@ func (s *Supervisor) once(ctx context.Context, p *pool, container string, log *s
 
 // register asks for a JIT config, with a fresh name per attempt: the call
 // creates a runner, so retrying under the same name after a lost response
-// would conflict. An orphan from a lost response stays offline and GitHub
-// removes it within a day.
+// would conflict. An orphan from a lost response stays offline until the
+// next start removes it, or GitHub does within a day.
 func (s *Supervisor) register(ctx context.Context, p *pool) (*github.JITRunner, error) {
 	var lastErr error
 	for attempt := 1; attempt <= 3; attempt++ {
@@ -285,9 +443,12 @@ func (s *Supervisor) register(ctx context.Context, p *pool) (*github.JITRunner, 
 			return reg, nil
 		}
 		lastErr = err
+		if _, ok := github.RateLimited(err); ok {
+			return nil, fmt.Errorf("registering a runner in %s: rate limited by GitHub: %w", p.runner.Scope(), err)
+		}
 		var apiErr *github.APIError
 		if errors.As(err, &apiErr) && (apiErr.Status == http.StatusUnauthorized || apiErr.Status == http.StatusForbidden || apiErr.Status == http.StatusNotFound) {
-			break // permissions or a wrong name; retrying won't help
+			return nil, fmt.Errorf("registering a runner in %s: %w%s", p.runner.Scope(), err, p.runner.PermissionHint())
 		}
 		select {
 		case <-ctx.Done():
@@ -295,34 +456,54 @@ func (s *Supervisor) register(ctx context.Context, p *pool) (*github.JITRunner, 
 		case <-time.After(time.Duration(attempt) * s.Backoff / 2):
 		}
 	}
-	return nil, fmt.Errorf("registering a runner in %s: %w%s", p.runner.Scope(), lastErr, p.runner.PermissionHint())
+	return nil, fmt.Errorf("registering a runner in %s: %w", p.runner.Scope(), lastErr)
 }
 
-// autoUpdate checks for a newer runner release on a timer and rebuilds the
-// image; the next job of every slot starts from it.
+// autoUpdate checks for a newer runner release on a timer (sooner after a
+// failure) and rebuilds the image; the next job of every slot starts from
+// it, and old images are pruned.
 func (s *Supervisor) autoUpdate(ctx context.Context, every time.Duration) {
-	t := time.NewTicker(every)
-	defer t.Stop()
+	wait := every
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-t.C:
+		case <-time.After(wait):
 		}
-		v, err := s.Images.Latest(ctx)
-		if err != nil {
-			s.Log.Warn("checking for a runner update failed", "err", err)
-			continue
-		}
-		built, err := s.Images.Ensure(ctx, v)
-		if err != nil {
-			s.Log.Error("updating the runner image failed; keeping the current one", "version", v, "err", err)
-			continue
-		}
-		if built {
-			s.Log.Info("runner image updated; new jobs use it", "version", v)
+		wait = every
+		if err := s.updateOnce(ctx); err != nil && ctx.Err() == nil {
+			wait = min(every, time.Hour)
+			s.Log.Error("runner image update failed; keeping the current image", "err", err, "retry_in", wait)
 		}
 	}
+}
+
+func (s *Supervisor) updateOnce(ctx context.Context) error {
+	cur, err := s.Images.CurrentVersion(ctx)
+	if err != nil {
+		return err
+	}
+	c, err := s.Images.Latest(ctx, cur)
+	if err != nil {
+		return err
+	}
+	if c.Note != "" {
+		s.Log.Info("runner update check", "note", c.Note)
+	}
+	if c.Version == "" || c.Version == cur {
+		return nil
+	}
+	built, err := s.Images.Ensure(ctx, c.Version)
+	if err != nil {
+		return err
+	}
+	if built {
+		s.Log.Info("runner image updated; new jobs use it", "version", c.Version)
+		if removed, err := s.Images.Prune(ctx); err == nil && len(removed) > 0 {
+			s.Log.Info("removed old runner images", "images", strings.Join(removed, ","))
+		}
+	}
+	return nil
 }
 
 func randomSuffix() string {
@@ -344,7 +525,7 @@ func (p *prefixWriter) Write(b []byte) (int, error) {
 	defer p.mu.Unlock()
 	p.buf = append(p.buf, b...)
 	for {
-		i := strings.IndexByte(string(p.buf), '\n')
+		i := bytes.IndexByte(p.buf, '\n')
 		if i < 0 {
 			break
 		}
