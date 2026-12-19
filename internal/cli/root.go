@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"strconv"
+	"strings"
 	"syscall"
 	"text/tabwriter"
 	"time"
@@ -24,8 +25,8 @@ import (
 	"github.com/toilops/github-self-hosted-runners/internal/firewall"
 	"github.com/toilops/github-self-hosted-runners/internal/github"
 	"github.com/toilops/github-self-hosted-runners/internal/image"
+	"github.com/toilops/github-self-hosted-runners/internal/logfile"
 	"github.com/toilops/github-self-hosted-runners/internal/secret"
-	"github.com/toilops/github-self-hosted-runners/internal/service"
 	"github.com/toilops/github-self-hosted-runners/internal/supervisor"
 )
 
@@ -53,8 +54,8 @@ type app struct {
 	verbose     bool
 	docker      *docker.CLI
 	secrets     *secret.Store
-	// svc replaces serviceManager in tests.
-	svc func(o serviceOpts, install bool) (*service.Manager, error)
+	// host replaces this machine's facts in the service commands' tests.
+	host *host
 }
 
 // Execute runs ghsr and returns the process exit code.
@@ -217,9 +218,10 @@ func owner(configPath string) string {
 	return hex.EncodeToString(sum[:])[:12]
 }
 
-// lock takes an exclusive, non-blocking lock for this installation so two
-// `ghsr up` (or `up` and `down`) can't fight over the same containers.
-func lock(own string) (release func(), err error) {
+// lockPath is the lock file for this installation: in /run/ghsr for root,
+// else in the user's state directory (a service running as that user uses
+// the same one, through its HOME).
+func lockPath(own string) (string, error) {
 	dir := os.Getenv("XDG_STATE_HOME")
 	switch {
 	case os.Geteuid() == 0:
@@ -229,14 +231,23 @@ func lock(own string) (release func(), err error) {
 	default:
 		home, err := os.UserHomeDir()
 		if err != nil {
-			return nil, err
+			return "", err
 		}
 		dir = filepath.Join(home, ".local", "state", "ghsr")
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	return filepath.Join(dir, own+".lock"), nil
+}
+
+// lock takes an exclusive, non-blocking lock for this installation so two
+// `ghsr up` (or `up` and `down`) can't fight over the same containers.
+func lock(own string) (release func(), err error) {
+	path, err := lockPath(own)
+	if err != nil {
 		return nil, err
 	}
-	path := filepath.Join(dir, own+".lock")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, err
+	}
 	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {
 		return nil, err
@@ -251,8 +262,31 @@ func lock(own string) (release func(), err error) {
 	return func() { f.Close() }, nil
 }
 
+// lockHolder reports the pid holding this installation's lock, without
+// taking it (which could make a starting `ghsr up` fail): the pid file
+// names a live process.
+func lockHolder(own string) (int, bool) {
+	path, err := lockPath(own)
+	if err != nil {
+		return 0, false
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return 0, false
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil || pid <= 0 || pid == os.Getpid() {
+		return 0, false
+	}
+	if err := syscall.Kill(pid, 0); err == nil || errors.Is(err, syscall.EPERM) {
+		return pid, true
+	}
+	return 0, false
+}
+
 func (a *app) upCmd() *cobra.Command {
-	return &cobra.Command{
+	var logFile string
+	cmd := &cobra.Command{
 		Use:   "up",
 		Short: "Build the image if needed and serve jobs until stopped",
 		Long: `Keeps each configured runner pool registered and waiting for jobs. Every
@@ -261,6 +295,14 @@ cancels running jobs gracefully and removes their registrations.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
+			if logFile != "" {
+				w, err := logfile.Open(logFile, logfile.DefaultMaxBytes, logfile.DefaultKeep)
+				if err != nil {
+					return err
+				}
+				a.out, a.errOut = w, w
+				cmd.SetErr(w)
+			}
 			c, err := a.loadConfig()
 			if err != nil {
 				return err
@@ -306,6 +348,8 @@ cancels running jobs gracefully and removes their registrations.`,
 			return s.Run(ctx)
 		},
 	}
+	cmd.Flags().StringVar(&logFile, "log-file", "", "write logs and job output to this file, rotated at 10 MB (keeps 3); the macOS service uses it")
+	return cmd
 }
 
 func (a *app) downCmd() *cobra.Command {

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"runtime"
 	"strings"
 	"time"
@@ -80,6 +81,15 @@ service. Exits non-zero if anything would stop ghsr from serving jobs.`,
 func (a *app) doctor(ctx context.Context, cmd *cobra.Command, r *report) {
 	r.info("ghsr", fmt.Sprintf("%s (%s/%s)", Version, runtime.GOOS, runtime.GOARCH))
 
+	// With a service installed and no -c, check the config the service
+	// uses, not this user's default.
+	m, _ := a.serviceManager(cmd, serviceOpts{name: service.DefaultName}, false)
+	explicit := cmd.Flags().Changed("config") || os.Getenv("GHSR_CONFIG") != ""
+	if m != nil && m.Installed() && !explicit && m.Spec.Config != "" {
+		a.configPath = m.Spec.Config
+		r.info("service", "checking the config the service uses")
+	}
+
 	c, cfgErr := a.loadConfig()
 	if cfgErr != nil {
 		r.fail("config", cfgErr.Error(), "")
@@ -106,7 +116,7 @@ func (a *app) doctor(ctx context.Context, cmd *cobra.Command, r *report) {
 		a.doctorImage(ctx, c, r)
 		a.doctorFirewall(ctx, c, r)
 	}
-	a.doctorService(ctx, cmd, r)
+	a.doctorService(ctx, m, r)
 }
 
 func dockerFix() string {
@@ -176,9 +186,10 @@ func (a *app) doctorGitHub(ctx context.Context, c *config.Config, r *report) {
 			continue
 		}
 		online, busy := 0, 0
+		re := poolRunnerName(rn.Name)
 		if list, err := gh.ListRunners(ctx, rn.Scope()); err == nil {
 			for _, x := range list {
-				if strings.HasPrefix(x.Name, rn.Name+"-") && x.Status == "online" {
+				if re.MatchString(x.Name) && x.Status == "online" {
 					online++
 					if x.Busy {
 						busy++
@@ -248,8 +259,9 @@ func (a *app) doctorFirewall(ctx context.Context, c *config.Config, r *report) {
 		docker.LabelRunner:  "ghsr-Doctor",
 		docker.LabelRole:    "net",
 	}
-	// Upper case: pool names are lower case, so this can't be a pool's network.
-	const netName = "ghsr-Doctor"
+	// Upper case: pool names are lower case, so this can't be a pool's
+	// network. The pid keeps two doctors from sharing (and removing) one.
+	netName := fmt.Sprintf("ghsr-Doctor-%d", os.Getpid())
 	n, err := a.docker.EnsureNetwork(ctx, netName, "ghsr-Doctor")
 	if err != nil {
 		r.fail("firewall", "creating a test network: "+err.Error(), "")
@@ -257,7 +269,7 @@ func (a *app) doctorFirewall(ctx context.Context, c *config.Config, r *report) {
 	}
 	defer a.docker.RemoveNetwork(context.WithoutCancel(ctx), netName)
 	fw := &firewall.Netns{Docker: a.docker, Policy: firewall.Policy{AllowDNS: c.Network.AllowDNS, Block: c.Network.Block}}
-	_, cleanup, err := fw.Secure(ctx, "ghsr-Doctor-"+own+"-net", img, netName, n.Gateway, labels)
+	_, cleanup, err := fw.Secure(ctx, netName+"-net", img, netName, n.Gateway, labels)
 	if err != nil {
 		r.fail("firewall", "can't be applied on this Docker: "+err.Error(), "ghsr up will refuse to start; set network.firewall: false to run without it")
 		return
@@ -266,16 +278,9 @@ func (a *app) doctorFirewall(ctx context.Context, c *config.Config, r *report) {
 	r.ok("firewall", "rules load in a job's network namespace")
 }
 
-func (a *app) doctorService(ctx context.Context, cmd *cobra.Command, r *report) {
-	running := false
-	if release, err := lock(owner(a.configPath)); err != nil {
-		running = true
-	} else {
-		release()
-	}
-	m, err := a.serviceManager(cmd, serviceOpts{name: service.DefaultName}, false)
-	if err != nil {
-		r.info("service", err.Error())
+func (a *app) doctorService(ctx context.Context, m *service.Manager, r *report) {
+	h, err := a.hostInfo()
+	if err != nil || m == nil {
 		return
 	}
 	st, err := m.State(ctx)
@@ -283,18 +288,24 @@ func (a *app) doctorService(ctx context.Context, cmd *cobra.Command, r *report) 
 		r.warn("service", err.Error(), "")
 		return
 	}
-	switch {
-	case !st.Installed && running:
-		r.ok("ghsr up", "running in a terminal (install the service to run it in the background: ghsr service install)")
-	case !st.Installed:
-		r.warn("ghsr up", "not running", "start it with ghsr up, or in the background with: ghsr service install")
-	case !st.Running:
-		r.warn("service", fmt.Sprintf("%s %s is %s", kindText(m.Spec.Kind), m.Spec.Name, st.Detail), "start it: ghsr service start; see why it stopped: ghsr logs")
-	default:
-		if ok, err := m.Current(); err == nil && !ok {
-			r.warn("service", fmt.Sprintf("%s running, but the unit doesn't match this ghsr or config", m.Spec.Name), "run: ghsr service install (rewrites the unit and restarts it)")
-			return
+	if !st.Installed {
+		// No service: is ghsr up running in a terminal? Read the lock's pid
+		// rather than take the lock, which could trip a starting ghsr up.
+		if pid, held := lockHolder(owner(a.configPath)); held {
+			r.ok("ghsr up", fmt.Sprintf("running in a terminal, pid %d (to run it in the background: ghsr service install)", pid))
+		} else {
+			r.warn("ghsr up", "not running", "start it with ghsr up, or in the background with: ghsr service install")
 		}
-		r.ok("service", fmt.Sprintf("%s %s %s, pid %d", kindText(m.Spec.Kind), m.Spec.Name, st.Detail, st.PID))
+		return
 	}
+	desc := fmt.Sprintf("%s %s", kindText(m.Spec.Kind), m.Spec.Name)
+	if !st.Running {
+		r.warn("service", fmt.Sprintf("%s is %s", desc, st.Detail), "start it: ghsr service start"+systemFlag(h, m.Spec)+"; see why it stopped: ghsr logs"+systemFlag(h, m.Spec))
+		return
+	}
+	if drift := a.serviceDrift(h, m.Spec); len(drift) > 0 {
+		r.warn("service", fmt.Sprintf("%s running, but %s", desc, strings.Join(drift, "; ")), "run ghsr service install again (it restarts only if the unit changes)")
+		return
+	}
+	r.ok("service", fmt.Sprintf("%s %s, pid %d", desc, st.Detail, st.PID))
 }

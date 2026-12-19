@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Manager installs and drives one Spec with systemctl or launchctl.
@@ -22,6 +23,8 @@ type Manager struct {
 	UID int
 	// Account is the user name lingering is enabled for (systemd user units).
 	Account string
+	// Sleep waits between launchctl retries; nil means time.Sleep.
+	Sleep func(time.Duration)
 }
 
 // State is what the service manager says about the service.
@@ -39,18 +42,35 @@ func (m *Manager) Installed() bool {
 	return err == nil
 }
 
-// Current reports whether the installed unit file is the one Render
-// produces now (same binary, config and settings).
-func (m *Manager) Current() (bool, error) {
+// Changed reports whether installing would change the unit file: it is
+// missing or differs from what Render produces now.
+func (m *Manager) Changed() (bool, error) {
 	want, err := m.Spec.Render()
 	if err != nil {
 		return false, err
 	}
 	have, err := os.ReadFile(m.Spec.Path())
+	if errors.Is(err, os.ErrNotExist) {
+		return true, nil
+	}
 	if err != nil {
 		return false, err
 	}
-	return bytes.Equal(want, have), nil
+	return !bytes.Equal(want, have), nil
+}
+
+// WouldRestart reports whether Install with these options would stop a
+// running service (cancelling its jobs).
+func (m *Manager) WouldRestart(ctx context.Context, o InstallOptions) (bool, error) {
+	if !o.Start {
+		return false, nil
+	}
+	st, err := m.State(ctx)
+	if err != nil || !st.Running {
+		return false, err
+	}
+	changed, err := m.Changed()
+	return changed || o.Restart, err
 }
 
 func (m *Manager) systemctl(ctx context.Context, args ...string) (string, error) {
@@ -63,58 +83,147 @@ func (m *Manager) systemctl(ctx context.Context, args ...string) (string, error)
 func (m *Manager) target() string { return fmt.Sprintf("gui/%d/%s", m.UID, m.Spec.Label()) }
 func (m *Manager) domain() string { return fmt.Sprintf("gui/%d", m.UID) }
 
-// Install writes the unit file, enables it and, with start, (re)starts it
-// so a changed binary or config takes effect. It returns notes for the
-// user (for example, that lingering couldn't be turned on).
-func (m *Manager) Install(ctx context.Context, start bool) (notes []string, err error) {
+// InstallOptions control Install.
+type InstallOptions struct {
+	// Start starts the service if it isn't running, and restarts it if the
+	// unit changed.
+	Start bool
+	// Restart restarts a running service even if the unit is unchanged.
+	Restart bool
+}
+
+// Install writes the unit file if it changed and enables it. With Start
+// it starts a stopped service and restarts a running one only when the
+// unit changed (or Restart is set), because a restart cancels running
+// jobs. It returns notes for the user.
+func (m *Manager) Install(ctx context.Context, o InstallOptions) (notes []string, err error) {
 	data, err := m.Spec.Render()
 	if err != nil {
 		return nil, err
 	}
-	path := m.Spec.Path()
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	changed, err := m.Changed()
+	if err != nil {
 		return nil, err
 	}
-	if m.Spec.Kind == KindLaunchd {
-		if err := os.MkdirAll(filepath.Dir(m.Spec.LogFile()), 0o700); err != nil {
+	path := m.Spec.Path()
+	if changed {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			return nil, err
+		}
+		if m.Spec.Kind == KindLaunchd {
+			if err := os.MkdirAll(filepath.Dir(m.Spec.LogFile()), 0o700); err != nil {
+				return nil, err
+			}
+		}
+		if err := writeFile(path, data, 0o644); err != nil {
 			return nil, err
 		}
 	}
-	if err := writeFile(path, data, 0o644); err != nil {
-		return nil, err
+	if m.Spec.Kind == KindLaunchd {
+		return m.installLaunchd(ctx, o, changed)
 	}
 
-	switch m.Spec.Kind {
-	case KindLaunchd:
-		// Unload any previous version so the new plist is read.
-		_, _ = m.Cmd.Run(ctx, "launchctl", "bootout", m.target())
-		if !start {
-			notes = append(notes, "it starts at your next login, or now with: ghsr service start")
-			return notes, nil
-		}
-		if _, err := m.Cmd.Run(ctx, "launchctl", "bootstrap", m.domain(), path); err != nil {
-			return notes, err
-		}
-		_, _ = m.Cmd.Run(ctx, "launchctl", "enable", m.target())
-		return notes, nil
-	default:
+	if changed {
 		if _, err := m.systemctl(ctx, "daemon-reload"); err != nil {
 			return notes, err
 		}
-		if _, err := m.systemctl(ctx, "enable", m.Spec.Unit()); err != nil {
-			return notes, err
-		}
-		if m.Spec.Kind == KindSystemdUser {
-			notes = append(notes, m.linger(ctx)...)
-		}
-		if start {
-			// restart starts a stopped unit too, and picks up a new binary.
-			if _, err := m.systemctl(ctx, "restart", m.Spec.Unit()); err != nil {
-				return notes, err
-			}
+	}
+	if _, err := m.systemctl(ctx, "enable", m.Spec.Unit()); err != nil {
+		return notes, err
+	}
+	if m.Spec.Kind == KindSystemdUser {
+		notes = append(notes, m.linger(ctx)...)
+	}
+	if !o.Start {
+		return notes, nil
+	}
+	st, err := m.State(ctx)
+	if err != nil {
+		return notes, err
+	}
+	switch {
+	case !st.Running:
+		_, err = m.systemctl(ctx, "start", m.Spec.Unit())
+	case changed || o.Restart:
+		_, err = m.systemctl(ctx, "restart", m.Spec.Unit())
+	default:
+		notes = append(notes, "unit unchanged and running, so not restarted (ghsr service restart restarts it)")
+	}
+	return notes, err
+}
+
+func (m *Manager) installLaunchd(ctx context.Context, o InstallOptions, changed bool) (notes []string, err error) {
+	loaded := m.loaded(ctx)
+	if !o.Start {
+		switch {
+		case loaded && changed:
+			notes = append(notes, "the running agent keeps its old settings until: ghsr service restart")
+		case !loaded:
+			notes = append(notes, "it starts at your next login, or now with: ghsr service start")
 		}
 		return notes, nil
 	}
+	if loaded && !changed && !o.Restart {
+		return append(notes, "agent unchanged and running, so not restarted (ghsr service restart restarts it)"), nil
+	}
+	return notes, m.reload(ctx, loaded)
+}
+
+// loaded reports whether launchd has the agent.
+func (m *Manager) loaded(ctx context.Context) bool {
+	_, err := m.Cmd.Run(ctx, "launchctl", "print", m.target())
+	return err == nil
+}
+
+// reload (re)loads the agent from its plist: enable first (bootstrap
+// refuses a disabled label), unload the old instance and wait until it has
+// gone (it may take a while to cancel jobs), then bootstrap, retrying the
+// "5: Input/output error" launchd returns while it is still tearing down.
+func (m *Manager) reload(ctx context.Context, loaded bool) error {
+	if _, err := m.Cmd.Run(ctx, "launchctl", "enable", m.target()); err != nil {
+		return err
+	}
+	if loaded {
+		_, _ = m.Cmd.Run(ctx, "launchctl", "bootout", m.target())
+		if err := m.waitUnloaded(ctx); err != nil {
+			return err
+		}
+	}
+	var err error
+	for attempt := range 3 {
+		if attempt > 0 {
+			m.sleep(time.Duration(attempt) * time.Second)
+		}
+		if _, err = m.Cmd.Run(ctx, "launchctl", "bootstrap", m.domain(), m.Spec.Path()); err == nil {
+			return nil
+		}
+		if !strings.Contains(err.Error(), "Input/output error") && !strings.Contains(err.Error(), ": 5:") {
+			return err
+		}
+	}
+	return err
+}
+
+func (m *Manager) waitUnloaded(ctx context.Context) error {
+	const step = 500 * time.Millisecond
+	for range (StopTimeoutSeconds + 5) * int(time.Second/step) {
+		if !m.loaded(ctx) {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		m.sleep(step)
+	}
+	return fmt.Errorf("%s is still loaded %ds after bootout", m.Spec.Label(), StopTimeoutSeconds+5)
+}
+
+func (m *Manager) sleep(d time.Duration) {
+	if m.Sleep != nil {
+		m.Sleep(d)
+		return
+	}
+	time.Sleep(d)
 }
 
 // linger makes a user unit start at boot rather than at login, and keep
@@ -168,12 +277,11 @@ func (m *Manager) Start(ctx context.Context) error {
 		return err
 	}
 	if m.Spec.Kind == KindLaunchd {
-		if _, err := m.Cmd.Run(ctx, "launchctl", "print", m.target()); err == nil {
+		if m.loaded(ctx) {
 			_, err := m.Cmd.Run(ctx, "launchctl", "kickstart", m.target())
 			return err
 		}
-		_, err := m.Cmd.Run(ctx, "launchctl", "bootstrap", m.domain(), m.Spec.Path())
-		return err
+		return m.reload(ctx, false)
 	}
 	_, err := m.systemctl(ctx, "start", m.Spec.Unit())
 	return err
@@ -187,11 +295,13 @@ func (m *Manager) Stop(ctx context.Context) error {
 	}
 	if m.Spec.Kind == KindLaunchd {
 		// KeepAlive would restart a killed agent: unload it instead.
-		if _, err := m.Cmd.Run(ctx, "launchctl", "print", m.target()); err != nil {
+		if !m.loaded(ctx) {
 			return nil
 		}
-		_, err := m.Cmd.Run(ctx, "launchctl", "bootout", m.target())
-		return err
+		if _, err := m.Cmd.Run(ctx, "launchctl", "bootout", m.target()); err != nil {
+			return err
+		}
+		return m.waitUnloaded(ctx)
 	}
 	_, err := m.systemctl(ctx, "stop", m.Spec.Unit())
 	return err
@@ -203,9 +313,8 @@ func (m *Manager) Restart(ctx context.Context) error {
 		return err
 	}
 	if m.Spec.Kind == KindLaunchd {
-		if _, err := m.Cmd.Run(ctx, "launchctl", "print", m.target()); err != nil {
-			_, err := m.Cmd.Run(ctx, "launchctl", "bootstrap", m.domain(), m.Spec.Path())
-			return err
+		if !m.loaded(ctx) {
+			return m.reload(ctx, false)
 		}
 		_, err := m.Cmd.Run(ctx, "launchctl", "kickstart", "-k", m.target())
 		return err

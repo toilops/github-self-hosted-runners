@@ -7,9 +7,14 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/user"
 	"path/filepath"
 	"regexp"
+	"runtime"
+	"slices"
+	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/spf13/cobra"
 	"github.com/toilops/github-self-hosted-runners/internal/config"
@@ -65,6 +70,7 @@ overwrites and deletes FILE.`,
 	imp.Flags().BoolVar(&noConfig, "no-config", false, "don't change the config file")
 
 	var delName, delStore string
+	var delForce bool
 	del := &cobra.Command{
 		Use:   "delete",
 		Short: "Delete a stored secret",
@@ -73,6 +79,9 @@ overwrites and deletes FILE.`,
 			r, err := secret.Parse(delStore + ":" + delName)
 			if err != nil {
 				return usageError{err}
+			}
+			if c, err := config.Load(a.configPath); err == nil && !delForce && slices.Contains(c.Secrets(), r) {
+				return fmt.Errorf("%s still uses %s; ghsr would stop working at its next start. Change the config first, or pass --force", a.configPath, r)
 			}
 			if err := a.secretStore().Delete(cmd.Context(), r); err != nil {
 				return err
@@ -83,12 +92,22 @@ overwrites and deletes FILE.`,
 	}
 	del.Flags().StringVar(&delName, "name", defaultKeyName, "secret name")
 	del.Flags().StringVar(&delStore, "store", secret.DefaultStore(), "store: "+secret.Systemd+" or "+secret.Keychain)
+	del.Flags().BoolVar(&delForce, "force", false, "delete even if the config still uses it")
 
 	cmd.AddCommand(imp, del)
 	return cmd
 }
 
 func (a *app) secretImport(ctx context.Context, file, name, store string, removeSource, noConfig bool) error {
+	if store == secret.Keychain && runtime.GOOS == "darwin" && os.Geteuid() == 0 {
+		return errors.New("under sudo this would go to root's keychain, which the LaunchAgent never reads: run it without sudo")
+	}
+	if store == secret.Systemd {
+		// Fail before touching anything on hosts without systemd 250+.
+		if err := a.secretStore().CheckSystemd(ctx); err != nil {
+			return err
+		}
+	}
 	var data []byte
 	var err error
 	if file == "-" {
@@ -174,7 +193,13 @@ func (a *app) secretImport(ctx context.Context, file, name, store string, remove
 
 	var next string
 	if ref.Store == secret.Systemd {
-		next = "rewrite the service so systemd loads the credential: sudo ghsr service install --system\nthen check it: sudo ghsr doctor"
+		install := "sudo ghsr service install"
+		if u := fileOwner(a.configPath); u != "" && u != "root" {
+			install = fmt.Sprintf("sudo ghsr service install --system --user %s -c %s", u, a.configPath)
+		} else if configUpdated {
+			install += " -c " + a.configPath
+		}
+		next = "rewrite the service so systemd loads the credential: " + install + "\nthen check it: sudo ghsr doctor"
 	} else {
 		next = "restart the service if it runs: ghsr service restart\nthen check it: ghsr doctor"
 	}
@@ -187,6 +212,10 @@ var fileKeyRE = regexp.MustCompile(`(?m)^([ \t]*)(private_key_file|file):(.*)$`)
 // rewriteConfigRef replaces the config line whose key file is file with a
 // reference to the secret, keeping everything else (comments included).
 func rewriteConfigRef(configPath, file, ref string) (bool, error) {
+	// Write through a symlinked config to the file it points at.
+	if real, err := filepath.EvalSymlinks(configPath); err == nil {
+		configPath = real
+	}
 	data, err := os.ReadFile(configPath)
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
@@ -240,6 +269,14 @@ func rewriteConfigRef(configPath, file, ref string) (bool, error) {
 		tmp.Close()
 		return false, err
 	}
+	// Under sudo the new file would be root's; keep the original owner, or
+	// a service running as that account can't read its config any more.
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok && os.Geteuid() == 0 {
+		if err := tmp.Chown(int(st.Uid), int(st.Gid)); err != nil {
+			tmp.Close()
+			return false, err
+		}
+	}
 	if err := tmp.Close(); err != nil {
 		return false, err
 	}
@@ -257,13 +294,39 @@ func canonical(p string) (string, error) {
 	return filepath.Clean(abs), nil
 }
 
-// wipe overwrites a file with zeros before removing it.
+// fileOwner is the user name owning path, or "".
+func fileOwner(path string) string {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return ""
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return ""
+	}
+	u, err := user.LookupId(strconv.FormatUint(uint64(st.Uid), 10))
+	if err != nil {
+		return ""
+	}
+	return u.Username
+}
+
+// wipe overwrites a file with zeros before removing it. It refuses a
+// symlink or anything but a regular file, rather than zero a target the
+// user didn't name.
 func wipe(path string) error {
-	f, err := os.OpenFile(path, os.O_WRONLY, 0)
+	fi, err := os.Lstat(path)
 	if err != nil {
 		return err
 	}
-	fi, err := f.Stat()
+	if !fi.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file (a symlink?); remove it yourself", path)
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return err
+	}
+	fi, err = f.Stat()
 	if err == nil {
 		_, err = f.Write(make([]byte, fi.Size()))
 	}

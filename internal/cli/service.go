@@ -1,19 +1,54 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"os/user"
 	"path/filepath"
+	"regexp"
 	"runtime"
+	"slices"
+	"strconv"
 	"strings"
+	"syscall"
+	"time"
 
 	"github.com/spf13/cobra"
 	"github.com/toilops/github-self-hosted-runners/internal/config"
 	"github.com/toilops/github-self-hosted-runners/internal/secret"
 	"github.com/toilops/github-self-hosted-runners/internal/service"
 )
+
+// host is what the service commands read about this machine. Tests
+// replace it to cover Linux and macOS, root and non-root, on any CI.
+type host struct {
+	goos       string
+	euid       int
+	uid        int
+	user       *user.User
+	lookup     func(name string) (*user.User, error)
+	getenv     func(string) string
+	executable func() (string, error)
+	cmd        service.Runner
+	sleep      func(time.Duration)
+}
+
+func (a *app) hostInfo() (*host, error) {
+	if a.host != nil {
+		return a.host, nil
+	}
+	cur, err := user.Current()
+	if err != nil {
+		return nil, err
+	}
+	return &host{
+		goos: runtime.GOOS, euid: os.Geteuid(), uid: os.Getuid(), user: cur,
+		lookup: user.Lookup, getenv: os.Getenv, executable: executable,
+		cmd: service.Exec{},
+	}, nil
+}
 
 type serviceOpts struct {
 	system bool
@@ -42,75 +77,78 @@ func unitName(name string) string {
 }
 
 // serviceManager works out which unit the command is about. For install
-// it builds the spec from scratch; for the other commands it finds the
-// installed unit (the user unit, else the system one).
+// it builds the spec for this caller; for every other command it reads
+// the spec recorded in the installed unit (the user unit, else the system
+// one), so what it reports doesn't depend on who runs it or from where.
 func (a *app) serviceManager(cmd *cobra.Command, o serviceOpts, install bool) (*service.Manager, error) {
-	if a.svc != nil {
-		return a.svc(o, install)
+	h, err := a.hostInfo()
+	if err != nil {
+		return nil, err
 	}
-	name := unitName(o.name)
-	m := &service.Manager{Cmd: service.Exec{}, UID: os.Getuid()}
-	spec := service.Spec{Name: name}
+	m := &service.Manager{Cmd: h.cmd, UID: h.uid, Sleep: h.sleep}
+	spec := service.Spec{Name: unitName(o.name)}
 
-	switch runtime.GOOS {
+	switch h.goos {
 	case "darwin":
 		spec.Kind = service.KindLaunchd
-		if os.Geteuid() == 0 {
+		if h.euid == 0 {
 			return nil, errors.New("on macOS ghsr runs as a LaunchAgent for your own account: run this without sudo")
 		}
 	case "linux":
 		spec.Kind = service.KindSystemdUser
-		if o.system || os.Geteuid() == 0 {
+		if o.system || h.euid == 0 {
 			spec.Kind = service.KindSystemdSystem
 		}
 	default:
-		return nil, fmt.Errorf("ghsr service supports Linux (systemd) and macOS (launchd), not %s", runtime.GOOS)
+		return nil, fmt.Errorf("ghsr service supports Linux (systemd) and macOS (launchd), not %s", h.goos)
 	}
 
-	cur, err := user.Current()
-	if err != nil {
-		return nil, err
-	}
 	switch spec.Kind {
 	case service.KindSystemdSystem:
 		// Default: whoever runs this (root under sudo), with the config
 		// that account would use. --user picks a dedicated account.
 		spec.User = o.user
 		if spec.User == "" {
-			spec.User = cur.Username
+			spec.User = h.user.Username
 		}
-		u, err := user.Lookup(spec.User)
+		u, err := h.lookup(spec.User)
 		if err != nil {
 			return nil, err
 		}
 		spec.Home = u.HomeDir
 	default:
-		spec.Home, err = os.UserHomeDir()
-		if err != nil {
-			return nil, err
-		}
-		m.Account = cur.Username
+		spec.Home = h.user.HomeDir
+		m.Account = h.user.Username
 	}
 
-	if !install && spec.Kind == service.KindSystemdUser && !o.system {
-		// Not installed for this user, but there is a system unit: use it.
-		sys := spec
-		sys.Kind = service.KindSystemdSystem
-		if _, err := os.Stat(spec.Path()); err != nil {
-			if _, err := os.Stat(sys.Path()); err == nil {
-				spec = sys
-				spec.User = cur.Username
+	if !install {
+		candidates := []service.Spec{spec}
+		if spec.Kind == service.KindSystemdUser {
+			sys := spec
+			sys.Kind = service.KindSystemdSystem
+			candidates = append(candidates, sys)
+		}
+		for _, c := range candidates {
+			if _, err := os.Stat(c.Path()); err != nil {
+				continue
 			}
+			installed, err := service.ReadInstalled(c.Path())
+			if err != nil {
+				return nil, err
+			}
+			m.Spec = installed
+			return m, nil
 		}
+		m.Spec = spec // not installed: commands report that
+		return m, nil
 	}
 
-	spec.Config = a.serviceConfigPath(cmd, spec)
-	spec.Binary, err = executable()
-	if err != nil {
+	spec.Config = a.serviceConfigPath(cmd, h, spec)
+	if spec.Binary, err = h.executable(); err != nil {
 		return nil, err
 	}
-	spec.Env = serviceEnv(spec)
-	if c, err := a.serviceConfig(spec); err == nil {
+	spec.Env = serviceEnv(h, spec)
+	if c, err := a.serviceConfig(h, spec); err == nil {
 		spec.Credentials = systemdCredentials(c)
 	}
 	m.Spec = spec
@@ -131,14 +169,11 @@ func systemdCredentials(c *config.Config) []string {
 // serviceConfigPath is the config the service will use: the one passed
 // with -c, or, for a system unit running as another user, that user's
 // default config.
-func (a *app) serviceConfigPath(cmd *cobra.Command, spec service.Spec) string {
+func (a *app) serviceConfigPath(cmd *cobra.Command, h *host, spec service.Spec) string {
 	p := a.configPath
-	explicit := cmd.Flags().Changed("config") || os.Getenv("GHSR_CONFIG") != ""
-	if spec.Kind == service.KindSystemdSystem && !explicit && spec.User != "root" {
-		cur, err := user.Current()
-		if err != nil || cur.Username != spec.User {
-			p = filepath.Join(spec.Home, ".config", "ghsr", "config.yaml")
-		}
+	explicit := cmd.Flags().Changed("config") || h.getenv("GHSR_CONFIG") != ""
+	if spec.Kind == service.KindSystemdSystem && !explicit && spec.User != "root" && spec.User != h.user.Username {
+		p = filepath.Join(spec.Home, ".config", "ghsr", "config.yaml")
 	}
 	if abs, err := filepath.Abs(p); err == nil {
 		p = abs
@@ -158,21 +193,23 @@ func executable() (string, error) {
 		return "", errors.New("this ghsr was started with `go run`; install it (go install, or a release archive) and run that")
 	}
 	if onPath, err := service.LookPath("ghsr"); err == nil {
-		if abs, err := filepath.Abs(onPath); err == nil {
-			a, errA := os.Stat(abs)
-			b, errB := os.Stat(self)
-			if errA == nil && errB == nil && os.SameFile(a, b) {
-				return abs, nil
-			}
+		if abs, err := filepath.Abs(onPath); err == nil && sameFile(abs, self) {
+			return abs, nil
 		}
 	}
 	return self, nil
 }
 
+func sameFile(a, b string) bool {
+	fa, errA := os.Stat(a)
+	fb, errB := os.Stat(b)
+	return errA == nil && errB == nil && os.SameFile(fa, fb)
+}
+
 // serviceEnv is the environment the service needs that the service manager
 // won't provide: a PATH that finds docker and, when the service runs as
 // you, the Docker endpoint your shell uses.
-func serviceEnv(spec service.Spec) map[string]string {
+func serviceEnv(h *host, spec service.Spec) map[string]string {
 	env := map[string]string{}
 	dirs := []string{}
 	if d, err := service.LookPath("docker"); err == nil {
@@ -194,10 +231,9 @@ func serviceEnv(spec service.Spec) map[string]string {
 		}
 	}
 	env["PATH"] = strings.Join(path, ":")
-	cur, err := user.Current()
-	if spec.Kind != service.KindSystemdSystem || (err == nil && spec.User == cur.Username) {
+	if runsAsCaller(h, spec) {
 		for _, k := range []string{"DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG", "DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY"} {
-			if v := os.Getenv(k); v != "" {
+			if v := h.getenv(k); v != "" {
 				env[k] = v
 			}
 		}
@@ -205,11 +241,15 @@ func serviceEnv(spec service.Spec) map[string]string {
 	return env
 }
 
+// runsAsCaller reports whether the service runs as whoever runs ghsr now.
+func runsAsCaller(h *host, spec service.Spec) bool {
+	return spec.Kind != service.KindSystemdSystem || spec.User == h.user.Username
+}
+
 // serviceConfig loads the config the service will use. Root can't load
 // another user's config (ownership check), so then it is only parsed.
-func (a *app) serviceConfig(spec service.Spec) (*config.Config, error) {
-	cur, _ := user.Current()
-	if spec.Kind != service.KindSystemdSystem || (cur != nil && cur.Username == spec.User) {
+func (a *app) serviceConfig(h *host, spec service.Spec) (*config.Config, error) {
+	if runsAsCaller(h, spec) {
 		c, err := config.Load(spec.Config)
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, fmt.Errorf("no config at %s; run `ghsr config init` first", spec.Config)
@@ -224,13 +264,14 @@ func (a *app) serviceConfig(spec service.Spec) (*config.Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", spec.Config, err)
 	}
+	c.Dir = filepath.Dir(spec.Config)
 	return c, nil
 }
 
 // checkServiceConfig makes sure the service will find a usable config and
 // can read its credential.
-func (a *app) checkServiceConfig(spec service.Spec) error {
-	c, err := a.serviceConfig(spec)
+func (a *app) checkServiceConfig(h *host, spec service.Spec) error {
+	c, err := a.serviceConfig(h, spec)
 	if err != nil {
 		return err
 	}
@@ -248,6 +289,131 @@ func (a *app) checkServiceConfig(spec service.Spec) error {
 				return fmt.Errorf("%s: %w; import it first: sudo ghsr secret import <file> --name %s", r, err, r.Name)
 			}
 		}
+	}
+	if runsAsCaller(h, spec) {
+		return nil
+	}
+	// A system unit for another account: that account must be able to read
+	// the config and any key or token file (root, writing them, can).
+	u, err := h.lookup(spec.User)
+	if err != nil {
+		return err
+	}
+	files := []string{spec.Config}
+	if app := c.Auth.GitHubApp; app != nil && app.PrivateKeyFile != "" {
+		files = append(files, c.Path(app.PrivateKeyFile))
+	}
+	if t := c.Auth.Token; t != nil && t.File != "" {
+		files = append(files, c.Path(t.File))
+	}
+	for _, f := range files {
+		if err := readableBy(f, u); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// readableBy checks the owner, group and mode bits of path let u read it.
+func readableBy(path string, u *user.User) error {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok || u.Uid == "0" {
+		return nil
+	}
+	mode := fi.Mode().Perm()
+	uid := strconv.FormatUint(uint64(st.Uid), 10)
+	gid := strconv.FormatUint(uint64(st.Gid), 10)
+	groups, _ := u.GroupIds()
+	switch {
+	case uid == u.Uid && mode&0o400 != 0:
+		return nil
+	case uid != u.Uid && (slices.Contains(groups, gid) || u.Gid == gid) && mode&0o040 != 0:
+		return nil
+	case uid != u.Uid && mode&0o004 != 0:
+		return nil
+	}
+	return fmt.Errorf("%s isn't readable by %s, which the service runs as; run: sudo chown %s %s", path, u.Username, u.Username, path)
+}
+
+// serviceDrift lists what has changed since the service was installed:
+// a moved or replaced binary, a missing config, or credentials that no
+// longer match the config. It compares the installed unit's recorded spec
+// with this machine, not with what this caller would install.
+func (a *app) serviceDrift(h *host, spec service.Spec) []string {
+	var notes []string
+	if self, err := h.executable(); err == nil && !sameFile(spec.Binary, self) {
+		if _, err := os.Stat(spec.Binary); err != nil {
+			notes = append(notes, fmt.Sprintf("the unit runs %s, which no longer exists", spec.Binary))
+		} else {
+			notes = append(notes, fmt.Sprintf("the unit runs %s, not this ghsr (%s)", spec.Binary, self))
+		}
+	}
+	if _, err := os.Stat(spec.Config); errors.Is(err, os.ErrNotExist) {
+		notes = append(notes, fmt.Sprintf("its config %s is missing", spec.Config))
+	} else if c, err := a.serviceConfig(h, spec); err == nil {
+		want := systemdCredentials(c)
+		have := append([]string{}, spec.Credentials...)
+		slices.Sort(want)
+		slices.Sort(have)
+		if !slices.Equal(want, have) {
+			notes = append(notes, fmt.Sprintf("the config uses systemd credentials %v but the unit loads %v", want, have))
+		}
+	}
+	return notes
+}
+
+// poolRunnerName matches the runner names the supervisor registers for a
+// pool: <pool>-<8 hex>.
+func poolRunnerName(pool string) *regexp.Regexp {
+	return regexp.MustCompile(`^` + regexp.QuoteMeta(pool) + `-[0-9a-f]{8}$`)
+}
+
+// busyJobs counts jobs the service's runners are running now, asking
+// GitHub. It is best effort: an error means "don't know".
+func (a *app) busyJobs(ctx context.Context, h *host, spec service.Spec) (int, error) {
+	c, err := a.serviceConfig(h, spec)
+	if err != nil {
+		return 0, err
+	}
+	clientFor, err := a.clients(c)
+	if err != nil {
+		return 0, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, checkTimeout)
+	defer cancel()
+	busy := 0
+	for _, r := range c.Runners {
+		list, err := clientFor(r).ListRunners(ctx, r.Scope())
+		if err != nil {
+			return 0, err
+		}
+		re := poolRunnerName(r.Name)
+		for _, x := range list {
+			if x.Busy && re.MatchString(x.Name) {
+				busy++
+			}
+		}
+	}
+	return busy, nil
+}
+
+// guardRestart refuses to stop a service that is running jobs, unless
+// force is set. If GitHub can't be asked, it warns and goes ahead.
+func (a *app) guardRestart(ctx context.Context, h *host, spec service.Spec, force bool) error {
+	if force {
+		return nil
+	}
+	n, err := a.busyJobs(ctx, h, spec)
+	if err != nil {
+		fmt.Fprintf(a.errOut, "warning: couldn't check for running jobs (%v); any running now will be cancelled\n", err)
+		return nil
+	}
+	if n > 0 {
+		return fmt.Errorf("%d job(s) are running and a restart would cancel them; wait for them to finish, or pass --force", n)
 	}
 	return nil
 }
@@ -270,30 +436,38 @@ func (a *app) serviceCmd() *cobra.Command {
 terminal, restarts if it stops, and starts again after a reboot.
 
   Linux   a systemd user unit (~/.config/systemd/user/ghsr.service), with
-          lingering turned on so it starts at boot; or, with --system, a
-          system unit that runs as a dedicated account.
+          lingering turned on so it starts at boot; or, as root or with
+          --system, a system unit (optionally for a dedicated account).
   macOS   a LaunchAgent (~/Library/LaunchAgents/dev.ghsr.plist) that starts
           at login; logs go to ~/Library/Logs/ghsr/.
 
 Run install again after upgrading or moving ghsr or the config: it rewrites
-the unit and restarts the service. ghsr logs shows its output.`,
+the unit and restarts the service if anything changed. A restart cancels
+running jobs, so install and restart refuse while jobs are running unless
+you pass --force. ghsr logs shows its output.`,
 	}
 
 	var inst serviceOpts
-	var noStart, printOnly bool
+	var noStart, printOnly, restartFlag, force bool
 	install := &cobra.Command{
 		Use:   "install",
 		Short: "Install and start the service for this config",
 		Example: `  ghsr service install                 # as you, using ~/.config/ghsr/config.yaml
   ghsr -c ~/staging.yaml service install --name staging
+  sudo ghsr service install                         # Linux, as root with /etc/ghsr/config.yaml
   sudo ghsr service install --system --user ghsr   # Linux, dedicated account`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			ctx := cmd.Context()
+			h, err := a.hostInfo()
+			if err != nil {
+				return err
+			}
 			m, err := a.serviceManager(cmd, inst, true)
 			if err != nil {
 				return err
 			}
-			if err := a.checkServiceConfig(m.Spec); err != nil {
+			if err := a.checkServiceConfig(h, m.Spec); err != nil {
 				return err
 			}
 			if printOnly {
@@ -304,19 +478,22 @@ the unit and restarts the service. ghsr logs shows its output.`,
 				fmt.Fprintf(a.out, "# %s\n%s", m.Spec.Path(), data)
 				return nil
 			}
-			if m.Spec.Kind == service.KindSystemdSystem && os.Geteuid() != 0 {
+			if m.Spec.Kind == service.KindSystemdSystem && h.euid != 0 {
 				return errors.New("a system unit needs root: run with sudo, or drop --system to install a user unit")
 			}
-			if !noStart && m.Spec.Kind != service.KindSystemdSystem {
-				if st, _ := m.State(cmd.Context()); !st.Running {
-					if release, err := lock(owner(m.Spec.Config)); err != nil {
-						return errors.New("ghsr up is already running in a terminal for this config: stop it (Ctrl-C), then install the service")
-					} else {
-						release()
-					}
+			opts := service.InstallOptions{Start: !noStart, Restart: restartFlag}
+			st, _ := m.State(ctx)
+			if !noStart && !st.Running && runsAsCaller(h, m.Spec) {
+				if pid, held := lockHolder(owner(m.Spec.Config)); held {
+					return fmt.Errorf("ghsr up is already running for this config (pid %d), probably in a terminal: stop it (Ctrl-C), then install the service", pid)
 				}
 			}
-			notes, err := m.Install(cmd.Context(), !noStart)
+			if restart, err := m.WouldRestart(ctx, opts); err == nil && restart {
+				if err := a.guardRestart(ctx, h, m.Spec, force); err != nil {
+					return err
+				}
+			}
+			notes, err := m.Install(ctx, opts)
 			for _, n := range notes {
 				fmt.Fprintln(a.out, "note:", n)
 			}
@@ -331,49 +508,62 @@ the unit and restarts the service. ghsr logs shows its output.`,
 			if m.Spec.Kind == service.KindSystemdSystem {
 				fmt.Fprintf(a.out, "  as:     %s\n", m.Spec.User)
 			}
-			fmt.Fprintln(a.out, "logs:    ghsr logs -f"+a.nameFlag(inst.name)+systemFlag(m.Spec))
+			fmt.Fprintln(a.out, "logs:    ghsr logs -f"+a.nameFlag(inst.name)+systemFlag(h, m.Spec))
 			return nil
 		},
 	}
 	inst.flags(install, true)
-	install.Flags().BoolVar(&noStart, "no-start", false, "write and enable the unit without starting it now")
+	install.Flags().BoolVar(&noStart, "no-start", false, "write and enable the unit without starting, stopping or restarting anything")
 	install.Flags().BoolVar(&printOnly, "print", false, "print the unit file instead of installing it")
+	install.Flags().BoolVar(&restartFlag, "restart", false, "restart a running service even if the unit is unchanged")
+	install.Flags().BoolVar(&force, "force", false, "restart even if jobs are running (they are cancelled)")
 
-	simple := func(use, short string, run func(*service.Manager, *cobra.Command) error) *cobra.Command {
+	simple := func(use, short string, run func(*service.Manager, *host, *cobra.Command) error) *cobra.Command {
 		var o serviceOpts
 		c := &cobra.Command{
 			Use:   use,
 			Short: short,
 			Args:  cobra.NoArgs,
 			RunE: func(cmd *cobra.Command, _ []string) error {
+				h, err := a.hostInfo()
+				if err != nil {
+					return err
+				}
 				m, err := a.serviceManager(cmd, o, false)
 				if err != nil {
 					return err
 				}
-				return run(m, cmd)
+				return run(m, h, cmd)
 			},
 		}
 		o.flags(c, false)
 		return c
 	}
 
-	uninstall := simple("uninstall", "Stop the service and remove it", func(m *service.Manager, cmd *cobra.Command) error {
+	var restartForce bool
+	uninstall := simple("uninstall", "Stop the service and remove it", func(m *service.Manager, _ *host, cmd *cobra.Command) error {
 		if err := m.Uninstall(cmd.Context()); err != nil {
 			return err
 		}
 		fmt.Fprintf(a.out, "removed %s\n", m.Spec.Path())
 		return nil
 	})
-	start := simple("start", "Start the service", func(m *service.Manager, cmd *cobra.Command) error {
+	start := simple("start", "Start the service", func(m *service.Manager, _ *host, cmd *cobra.Command) error {
 		return m.Start(cmd.Context())
 	})
-	stop := simple("stop", "Stop the service (running jobs are cancelled and deregistered)", func(m *service.Manager, cmd *cobra.Command) error {
+	stop := simple("stop", "Stop the service (running jobs are cancelled and deregistered)", func(m *service.Manager, _ *host, cmd *cobra.Command) error {
 		return m.Stop(cmd.Context())
 	})
-	restart := simple("restart", "Restart the service, for example after upgrading ghsr", func(m *service.Manager, cmd *cobra.Command) error {
+	restart := simple("restart", "Restart the service, for example after upgrading ghsr", func(m *service.Manager, h *host, cmd *cobra.Command) error {
+		if st, err := m.State(cmd.Context()); err == nil && st.Running {
+			if err := a.guardRestart(cmd.Context(), h, m.Spec, restartForce); err != nil {
+				return err
+			}
+		}
 		return m.Restart(cmd.Context())
 	})
-	status := simple("status", "Show whether the service is installed and running", func(m *service.Manager, cmd *cobra.Command) error {
+	restart.Flags().BoolVar(&restartForce, "force", false, "restart even if jobs are running (they are cancelled)")
+	status := simple("status", "Show whether the service is installed and running", func(m *service.Manager, h *host, cmd *cobra.Command) error {
 		st, err := m.State(cmd.Context())
 		if err != nil {
 			return err
@@ -389,10 +579,14 @@ the unit and restarts the service. ghsr logs shows its output.`,
 			fmt.Fprintln(a.out, "install: ghsr service install")
 			return nil
 		}
-		if ok, err := m.Current(); err == nil && !ok {
-			fmt.Fprintln(a.out, "note:    the unit differs from what this ghsr would write (ghsr, the config or the Docker endpoint moved); run: ghsr service install")
+		fmt.Fprintf(a.out, "runs:    %s up --config %s\n", m.Spec.Binary, m.Spec.Config)
+		if m.Spec.User != "" {
+			fmt.Fprintf(a.out, "as:      %s\n", m.Spec.User)
 		}
-		fmt.Fprintln(a.out, "logs:    ghsr logs -f"+a.nameFlag(m.Spec.Name)+systemFlag(m.Spec))
+		for _, d := range a.serviceDrift(h, m.Spec) {
+			fmt.Fprintf(a.out, "note:    %s; run ghsr service install again\n", d)
+		}
+		fmt.Fprintln(a.out, "logs:    ghsr logs -f"+a.nameFlag(m.Spec.Name)+systemFlag(h, m.Spec))
 		return nil
 	})
 	cmd.AddCommand(install, uninstall, start, stop, restart, status)
@@ -406,8 +600,8 @@ func (a *app) nameFlag(name string) string {
 	return " --name " + strings.TrimPrefix(unitName(name), "ghsr-")
 }
 
-func systemFlag(s service.Spec) string {
-	if s.Kind == service.KindSystemdSystem && os.Geteuid() != 0 {
+func systemFlag(h *host, s service.Spec) string {
+	if s.Kind == service.KindSystemdSystem && h.euid != 0 {
 		return " --system"
 	}
 	return ""

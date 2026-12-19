@@ -151,20 +151,26 @@ environment once read, so `docker` never inherits it).
 
 ### Keeping the key encrypted
 
-A `.pem` with `chmod 600` is readable by root and by anything running as
-you. `ghsr secret import` moves the key (or a token) into encrypted storage
-and points the config at it:
+`ghsr secret import` moves the key (or a token) out of a plain file into
+encrypted storage and points the config at it:
 
-| | Store | Who can read it |
-|---|---|---|
-| Linux | **systemd credentials**: `/etc/credstore.encrypted/ghsr-app-key`, encrypted with the machine's TPM if it has one plus a host key only root can read | systemd decrypts it at start for the ghsr service only (`LoadCredentialEncrypted=`), into a private in-memory directory; root can decrypt it with `systemd-creds` |
-| macOS | **login keychain** (item "ghsr", account `ghsr-app-key`) | you, while your keychain is unlocked (when you're logged in, which is when the LaunchAgent runs) |
+| | Store | Who can read it | What it protects against |
+|---|---|---|---|
+| Linux (systemd **250+**: Ubuntu 24.04, Debian 12, RHEL 9) | **systemd credentials**: `/etc/credstore.encrypted/ghsr-app-key`, encrypted with the machine's TPM if it has one plus a host key only root can read | systemd decrypts it at start for the ghsr service only (`LoadCredentialEncrypted=`), into a private in-memory directory; root can decrypt it with `systemd-creds` | the key at rest: backups, a copied disk, and (with a TPM) the file on another machine. Not root, and not code running as the service account while it runs |
+| macOS | **login keychain** (item "ghsr", account `ghsr-app-key`) | any process running as you while your keychain is unlocked (when you're logged in, which is when the LaunchAgent runs): ghsr reads it with `/usr/bin/security`, which the item trusts | the key at rest: Time Machine and other backups, and a disk without FileVault. Not code running as you |
+
+So this is about keeping the key off disk in the clear, not about hiding it
+from your own account: anything that can run code as the account ghsr runs
+as can read it either way. Run ghsr as a dedicated account to narrow that.
+
+Ubuntu 22.04 ships systemd 249, which has no `systemd-creds`; `ghsr secret
+import` says so and leaves your file alone. Keep a `chmod 600` file there.
 
 **Moving an existing key file (Linux, ghsr running as a root service):**
 
 ```sh
 sudo ghsr secret import /root/github_credential --remove-source
-sudo ghsr service install         # adds LoadCredentialEncrypted= and restarts
+sudo ghsr service install         # adds LoadCredentialEncrypted= and restarts (waits for running jobs; --force to cancel them)
 sudo ghsr doctor                  # "credential ... key from systemd-creds:ghsr-app-key"
 ```
 
@@ -361,7 +367,7 @@ ghsr service install
 | | What it installs | Starts | Logs |
 |---|---|---|---|
 | Linux | a systemd **user** unit, `~/.config/systemd/user/ghsr.service` | at boot (ghsr turns on [lingering](https://www.freedesktop.org/software/systemd/man/latest/loginctl.html) for you, or tells you the `sudo` command if your distribution doesn't allow it) | the journal |
-| macOS | a **LaunchAgent**, `~/Library/LaunchAgents/dev.ghsr.plist` | at login | `~/Library/Logs/ghsr/ghsr.log` |
+| macOS | a **LaunchAgent**, `~/Library/LaunchAgents/dev.ghsr.plist` | at login | `~/Library/Logs/ghsr/ghsr.log`, rotated by ghsr at 10 MB (3 kept) |
 
 No root needed. The service runs `ghsr up --config <your config>` with the
 same `ghsr` binary, a `PATH` that finds `docker`, and your shell's
@@ -379,8 +385,12 @@ ghsr service uninstall
 ```
 
 After upgrading or moving `ghsr` or the config, run `ghsr service install`
-again: it rewrites the unit and restarts the service. `ghsr service status`
-and `ghsr doctor` tell you when the installed unit no longer matches.
+again: it rewrites the unit and restarts the service only if the unit
+changed (`--restart` restarts anyway). A restart cancels running jobs, so
+`install` and `service restart` check GitHub first and refuse while any of
+this config's runners is busy; wait, or pass `--force`. `ghsr service
+status` and `ghsr doctor` read the installed unit and tell you when the
+binary it runs is gone or replaced, or its config is missing.
 `ghsr service install --print` shows the unit without installing it.
 
 A config that reads its token from an environment variable

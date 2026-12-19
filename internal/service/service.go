@@ -8,6 +8,8 @@ package service
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -28,6 +30,9 @@ const (
 	KindSystemdSystem = "systemd-system" // /etc/systemd/system, User= a dedicated account
 	KindLaunchd       = "launchd"        // ~/Library/LaunchAgents, starts at login
 )
+
+// SystemUnitDir is where system units go (a variable for tests).
+var SystemUnitDir = "/etc/systemd/system"
 
 // DefaultName is the service name when only one config is installed.
 const DefaultName = "ghsr"
@@ -125,7 +130,7 @@ func (s Spec) Unit() string { return s.Name + ".service" }
 func (s Spec) Path() string {
 	switch s.Kind {
 	case KindSystemdSystem:
-		return filepath.Join("/etc/systemd/system", s.Unit())
+		return filepath.Join(SystemUnitDir, s.Unit())
 	case KindSystemdUser:
 		return filepath.Join(userConfigDir(s.Home), "systemd", "user", s.Unit())
 	default:
@@ -139,6 +144,59 @@ func (s Spec) LogFile() string {
 		return ""
 	}
 	return filepath.Join(s.Home, "Library", "Logs", "ghsr", s.Name+".log")
+}
+
+// CrashLogFile is where launchd sends output from before ghsr opens
+// LogFile, or from a crash.
+func (s Spec) CrashLogFile() string {
+	if s.Kind != KindLaunchd {
+		return ""
+	}
+	return filepath.Join(s.Home, "Library", "Logs", "ghsr", s.Name+".launchd.log")
+}
+
+// stampPrefix starts the line that records the spec in the unit file, so
+// later commands use what was installed rather than re-deriving it from
+// whoever runs them.
+const stampPrefix = "ghsr-spec: "
+
+type stamp struct {
+	Kind        string   `json:"kind"`
+	Name        string   `json:"name"`
+	Binary      string   `json:"binary"`
+	Config      string   `json:"config"`
+	User        string   `json:"user,omitempty"`
+	Home        string   `json:"home"`
+	Credentials []string `json:"credentials,omitempty"`
+}
+
+func (s Spec) stamp() string {
+	b, _ := json.Marshal(stamp{s.Kind, s.Name, s.Binary, s.Config, s.User, s.Home, s.Credentials})
+	return base64.StdEncoding.EncodeToString(b)
+}
+
+var stampRE = regexp.MustCompile(`(?m)` + regexp.QuoteMeta(stampPrefix) + `([A-Za-z0-9+/=]+)`)
+
+// ReadInstalled returns the spec recorded in an installed unit file (Env
+// is not recorded).
+func ReadInstalled(path string) (Spec, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return Spec{}, err
+	}
+	m := stampRE.FindSubmatch(data)
+	if m == nil {
+		return Spec{}, fmt.Errorf("%s wasn't written by this version of ghsr; run ghsr service install again", path)
+	}
+	raw, err := base64.StdEncoding.DecodeString(string(m[1]))
+	if err != nil {
+		return Spec{}, fmt.Errorf("%s: unreadable ghsr-spec line", path)
+	}
+	var st stamp
+	if err := json.Unmarshal(raw, &st); err != nil {
+		return Spec{}, fmt.Errorf("%s: unreadable ghsr-spec line", path)
+	}
+	return Spec{Kind: st.Kind, Name: st.Name, Binary: st.Binary, Config: st.Config, User: st.User, Home: st.Home, Credentials: st.Credentials}, nil
 }
 
 func userConfigDir(home string) string {
@@ -163,12 +221,15 @@ func (s Spec) systemd() []byte {
 	var b bytes.Buffer
 	w := func(format string, a ...any) { fmt.Fprintf(&b, format+"\n", a...) }
 	w("# Written by `ghsr service install`. Run it again after moving ghsr or the config.")
+	w("# %s%s", stampPrefix, s.stamp())
 	w("[Unit]")
 	w("Description=ghsr GitHub Actions runners (%s)", sdEscape(s.Config))
 	w("Documentation=%s", Docs)
-	w("Wants=network-online.target")
-	w("After=network-online.target")
 	if s.Kind == KindSystemdSystem {
+		// The user manager has no network-online.target; only system units
+		// can wait for it.
+		w("Wants=network-online.target")
+		w("After=network-online.target")
 		// Wants, not Requires: Docker may be a snap, rootless or another
 		// unit name. ghsr up exits when Docker isn't reachable and
 		// Restart= brings it back.
@@ -196,6 +257,18 @@ func (s Spec) systemd() []byte {
 	w("# ghsr cancels running jobs and removes their registrations on SIGTERM.")
 	w("KillMode=mixed")
 	w("TimeoutStopSec=%d", StopTimeoutSeconds)
+	if s.Kind == KindSystemdSystem {
+		// Cheap hardening that leaves ghsr's own needs alone (the docker
+		// socket, ~/.docker, its state directory). ProtectSystem/ProtectHome
+		// are left out: the docker CLI writes under the home directory.
+		w("NoNewPrivileges=yes")
+		w("PrivateTmp=yes")
+		w("ProtectKernelTunables=yes")
+		w("ProtectKernelModules=yes")
+		w("ProtectControlGroups=yes")
+		w("RestrictSUIDSGID=yes")
+		w("LockPersonality=yes")
+	}
 	w("")
 	w("[Install]")
 	if s.Kind == KindSystemdSystem {
@@ -230,11 +303,14 @@ func (s Spec) plist() []byte {
 	w(`<?xml version="1.0" encoding="UTF-8"?>`)
 	w(`<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">`)
 	w(`<!-- Written by ghsr service install. Run it again after moving ghsr or the config. -->`)
+	w(`<!-- %s%s -->`, stampPrefix, s.stamp())
 	w(`<plist version="1.0">`)
 	w(`<dict>`)
 	w(`  <key>Label</key>%s`, str(s.Label()))
 	w(`  <key>ProgramArguments</key>`)
-	w(`  <array>%s%s%s%s</array>`, str(s.Binary), str("up"), str("--config"), str(s.Config))
+	// ghsr writes and rotates its own log; launchd's paths only catch what
+	// happens before it opens it (or a crash).
+	w(`  <array>%s%s%s%s%s%s</array>`, str(s.Binary), str("up"), str("--config"), str(s.Config), str("--log-file"), str(s.LogFile()))
 	if len(s.Env) > 0 {
 		w(`  <key>EnvironmentVariables</key>`)
 		w(`  <dict>`)
@@ -250,8 +326,8 @@ func (s Spec) plist() []byte {
 	w(`  <!-- Time to cancel running jobs and remove their registrations. -->`)
 	w(`  <key>ExitTimeOut</key><integer>%d</integer>`, StopTimeoutSeconds)
 	w(`  <key>ProcessType</key><string>Background</string>`)
-	w(`  <key>StandardOutPath</key>%s`, str(s.LogFile()))
-	w(`  <key>StandardErrorPath</key>%s`, str(s.LogFile()))
+	w(`  <key>StandardOutPath</key>%s`, str(s.CrashLogFile()))
+	w(`  <key>StandardErrorPath</key>%s`, str(s.CrashLogFile()))
 	w(`</dict>`)
 	w(`</plist>`)
 	return b.Bytes()

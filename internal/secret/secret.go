@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 )
 
@@ -76,9 +77,10 @@ type Store struct {
 	// Run runs a command with stdin and returns its stdout. Tests swap it.
 	Run func(ctx context.Context, stdin []byte, name string, args ...string) ([]byte, error)
 	// CredDir is the directory of encrypted systemd credentials (CredStoreDir).
-	CredDir string
-	Getenv  func(string) string
-	Geteuid func() int
+	CredDir  string
+	Getenv   func(string) string
+	Geteuid  func() int
+	LookPath func(string) (string, error)
 }
 
 func (s *Store) run(ctx context.Context, stdin []byte, name string, args ...string) ([]byte, error) {
@@ -155,7 +157,11 @@ func (s *Store) Read(ctx context.Context, r Ref) ([]byte, error) {
 		if s.euid() != 0 {
 			return nil, fmt.Errorf("%s can only be decrypted by root or by the ghsr service (systemd loads it with LoadCredentialEncrypted=); run this with sudo, or through ghsr service", r)
 		}
-		return s.run(ctx, nil, "systemd-creds", "decrypt", "--name="+r.Name, path, "-")
+		data, err := s.run(ctx, nil, "systemd-creds", "decrypt", "--name="+r.Name, path, "-")
+		if err != nil {
+			return nil, fmt.Errorf("%w\nif this machine's TPM or /var/lib/systemd/credential.secret changed (new board, reinstall, cleared TPM), the credential can't be decrypted here any more: import the key again", err)
+		}
+		return data, nil
 	case Keychain:
 		out, err := s.run(ctx, nil, "security", "find-generic-password", "-s", KeychainService, "-a", r.Name, "-w")
 		if errors.Is(err, ErrNotFound) {
@@ -181,6 +187,9 @@ func (s *Store) Write(ctx context.Context, r Ref, data []byte) error {
 		if s.euid() != 0 {
 			return errors.New("encrypting a systemd credential needs root: run this with sudo")
 		}
+		if err := s.CheckSystemd(ctx); err != nil {
+			return err
+		}
 		dir := filepath.Dir(s.credPath(r.Name))
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return err
@@ -205,6 +214,41 @@ func (s *Store) Write(ctx context.Context, r Ref, data []byte) error {
 		return err
 	}
 	return fmt.Errorf("unknown secret store %q", r.Store)
+}
+
+// MinSystemd is the first systemd with systemd-creds and
+// LoadCredentialEncrypted=.
+const MinSystemd = 250
+
+var systemdVersionRE = regexp.MustCompile(`^systemd (\d+)`)
+
+// CheckSystemd reports whether this host can use systemd credentials.
+func (s *Store) CheckSystemd(ctx context.Context) error {
+	look := s.LookPath
+	if look == nil {
+		look = exec.LookPath
+	}
+	hint := "keep the key in a chmod 600 file (private_key_file) instead"
+	out, err := s.run(ctx, nil, "systemctl", "--version")
+	if err != nil {
+		return fmt.Errorf("systemd credentials need systemd %d or later, and systemctl isn't working here (%v); %s", MinSystemd, err, hint)
+	}
+	m := systemdVersionRE.FindSubmatch(out)
+	if m == nil {
+		return fmt.Errorf("can't tell the systemd version from %q; %s", firstLine(out), hint)
+	}
+	if v, _ := strconv.Atoi(string(m[1])); v < MinSystemd {
+		return fmt.Errorf("systemd credentials need systemd %d or later (Ubuntu 24.04, Debian 12, RHEL 9); this host has %d; %s", MinSystemd, v, hint)
+	}
+	if _, err := look("systemd-creds"); err != nil {
+		return fmt.Errorf("systemd-creds isn't installed; %s", hint)
+	}
+	return nil
+}
+
+func firstLine(b []byte) string {
+	line, _, _ := strings.Cut(string(b), "\n")
+	return line
 }
 
 // Delete removes a secret.

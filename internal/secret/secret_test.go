@@ -2,7 +2,11 @@ package secret
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
 	"encoding/base64"
+	"encoding/pem"
 	"errors"
 	"os"
 	"path/filepath"
@@ -138,9 +142,13 @@ func TestSystemdWrite(t *testing.T) {
 	var args []string
 	euid := 1000
 	s := &Store{
-		CredDir: filepath.Join(dir, "store"),
-		Geteuid: func() int { return euid },
-		Run: func(_ context.Context, in []byte, _ string, a ...string) ([]byte, error) {
+		CredDir:  filepath.Join(dir, "store"),
+		Geteuid:  func() int { return euid },
+		LookPath: func(string) (string, error) { return "/usr/bin/systemd-creds", nil },
+		Run: func(_ context.Context, in []byte, name string, a ...string) ([]byte, error) {
+			if name == "systemctl" {
+				return []byte("systemd 255 (255.4-1ubuntu8)\n+PAM +AUDIT"), nil
+			}
 			stdin, args = in, a
 			return nil, os.WriteFile(a[len(a)-1], []byte("ciphertext"), 0o644)
 		},
@@ -174,7 +182,13 @@ func TestRealKeychain(t *testing.T) {
 	ctx := context.Background()
 	r := Ref{Keychain, "ghsr-test-" + strings.ReplaceAll(t.Name(), "/", "-")}
 	t.Cleanup(func() { s.Delete(ctx, r) })
-	want := "-----BEGIN RSA PRIVATE KEY-----\nline one\nline two\n-----END RSA PRIVATE KEY-----\n"
+	// A 4096-bit key: the longest a GitHub App user is likely to have,
+	// through security's interactive line reader.
+	k, err := rsa.GenerateKey(rand.Reader, 4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(k)}))
 	if err := s.Write(ctx, r, []byte(want)); err != nil {
 		t.Fatal(err)
 	}
@@ -214,5 +228,49 @@ func TestRealSystemdCreds(t *testing.T) {
 	got, err := s.Read(context.Background(), r)
 	if err != nil || string(got) != want {
 		t.Fatalf("read %q %v", got, err)
+	}
+}
+
+func TestCheckSystemd(t *testing.T) {
+	for _, tc := range []struct {
+		version string
+		creds   bool
+		want    string
+	}{
+		{"systemd 255 (255.4-1ubuntu8)", true, ""},
+		{"systemd 250 (250.3)", true, ""},
+		{"systemd 249 (249.11-0ubuntu3)", true, "this host has 249"},
+		{"systemd 255 (255.4)", false, "isn't installed"},
+		{"something else", true, "can't tell"},
+	} {
+		s := &Store{
+			LookPath: func(string) (string, error) {
+				if tc.creds {
+					return "/usr/bin/systemd-creds", nil
+				}
+				return "", errors.New("not found")
+			},
+			Run: func(context.Context, []byte, string, ...string) ([]byte, error) {
+				return []byte(tc.version + "\n"), nil
+			},
+		}
+		err := s.CheckSystemd(context.Background())
+		if tc.want == "" && err != nil || tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)) {
+			t.Errorf("%q creds=%v: %v", tc.version, tc.creds, err)
+		}
+	}
+}
+
+func TestSystemdDecryptFailureHint(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "k"), []byte("ciphertext"), 0o600)
+	s := &Store{
+		CredDir: dir, Getenv: func(string) string { return "" }, Geteuid: func() int { return 0 },
+		Run: func(context.Context, []byte, string, ...string) ([]byte, error) {
+			return nil, errors.New("systemd-creds decrypt: Failed to decrypt")
+		},
+	}
+	if _, err := s.Read(context.Background(), Ref{Systemd, "k"}); err == nil || !strings.Contains(err.Error(), "import the key again") {
+		t.Errorf("err = %v", err)
 	}
 }
