@@ -70,6 +70,12 @@ jobs:
           # The firewall helper runs iptables-restore from this image.
           docker run --rm --user 0 --cap-drop ALL --cap-add NET_ADMIN --cap-add NET_RAW --entrypoint iptables localhost/ghsr-runner:current -S
           docker run --rm --user 0 --cap-drop ALL --cap-add NET_ADMIN --cap-add NET_RAW --entrypoint ip6tables localhost/ghsr-runner:current -S
+          # doctor loads the firewall into a test namespace the way ghsr up
+          # does, then cleans up. (The credential check fails here: no token.)
+          ./ghsr doctor | tee doctor.txt || true
+          grep -q '✓ firewall' doctor.txt
+          ! docker network ls --format '{{.Name}}' | grep -q ghsr-Doctor
+          ! docker ps -a --format '{{.Names}}' | grep -q ghsr-Doctor
 
   goreleaser-snapshot:
     name: "release config"

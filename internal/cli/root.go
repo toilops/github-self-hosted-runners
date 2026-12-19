@@ -24,6 +24,7 @@ import (
 	"github.com/toilops/github-self-hosted-runners/internal/firewall"
 	"github.com/toilops/github-self-hosted-runners/internal/github"
 	"github.com/toilops/github-self-hosted-runners/internal/image"
+	"github.com/toilops/github-self-hosted-runners/internal/service"
 	"github.com/toilops/github-self-hosted-runners/internal/supervisor"
 )
 
@@ -50,6 +51,8 @@ type app struct {
 	configPath  string
 	verbose     bool
 	docker      *docker.CLI
+	// svc replaces serviceManager in tests.
+	svc func(o serviceOpts, install bool) (*service.Manager, error)
 }
 
 // Execute runs ghsr and returns the process exit code.
@@ -83,7 +86,9 @@ machine, running as an unprivileged user with no access to your LAN.
 Get started:
   ghsr config init          write a starter config file
   ghsr config check         check the config, GitHub access and Docker
-  ghsr up                   build the image and start serving jobs`,
+  ghsr up                   build the image and start serving jobs
+  ghsr service install      or run it in the background, at boot
+  ghsr doctor               find out why something isn't working`,
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
@@ -92,7 +97,7 @@ Get started:
 	root.SetFlagErrorFunc(func(_ *cobra.Command, err error) error { return usageError{err} })
 	root.PersistentFlags().StringVarP(&a.configPath, "config", "c", config.DefaultPath(), "config file ($GHSR_CONFIG)")
 	root.PersistentFlags().BoolVarP(&a.verbose, "verbose", "v", false, "debug logging")
-	root.AddCommand(a.upCmd(), a.downCmd(), a.statusCmd(), a.imageCmd(), a.configCmd(), a.versionCmd())
+	root.AddCommand(a.upCmd(), a.downCmd(), a.statusCmd(), a.imageCmd(), a.configCmd(), a.serviceCmd(), a.logsCmd(), a.doctorCmd(), a.versionCmd())
 	return root
 }
 
@@ -248,7 +253,7 @@ func lock(own string) (release func(), err error) {
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		pid, _ := os.ReadFile(path)
 		f.Close()
-		return nil, fmt.Errorf("ghsr up is already running for this config (pid %s); stop it first (Ctrl-C, or systemctl stop ghsr)", string(pid))
+		return nil, fmt.Errorf("ghsr up is already running for this config (pid %s); stop it first (Ctrl-C, or ghsr service stop)", string(pid))
 	}
 	_ = f.Truncate(0)
 	_, _ = f.WriteAt([]byte(strconv.Itoa(os.Getpid())), 0)

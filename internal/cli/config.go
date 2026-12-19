@@ -11,6 +11,7 @@ import (
 
 	"github.com/spf13/cobra"
 	"github.com/toilops/github-self-hosted-runners/internal/config"
+	"github.com/toilops/github-self-hosted-runners/internal/github"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -123,23 +124,8 @@ func (a *app) configCmd() *cobra.Command {
 			defer cancel()
 			var errs []error
 			for _, r := range c.Runners {
-				gh := clientFor(r)
-				if _, err := gh.ListRunners(ctx, r.Scope()); err != nil {
-					errs = append(errs, fmt.Errorf("runner %q: %w%s", r.Name, err, r.PermissionHint()))
-					continue
-				}
-				if r.Organization != "" {
-					g, err := gh.RunnerGroupByName(ctx, r.Organization, r.RunnerGroup)
-					if err != nil {
-						errs = append(errs, fmt.Errorf("runner %q: %w", r.Name, err))
-						continue
-					}
-					if g.AllowsPublicRepositories && !r.AllowPublic {
-						errs = append(errs, fmt.Errorf("runner %q: runner group %q allows public repositories; ghsr up will refuse it unless you turn that off or set allow_public: true", r.Name, g.Name))
-						continue
-					}
-				} else if private, err := gh.RepoIsPrivate(ctx, r.Repository); err == nil && !private && !r.AllowPublic {
-					errs = append(errs, fmt.Errorf("runner %q: %s is public; ghsr up will refuse it unless allow_public: true", r.Name, r.Repository))
+				if err := verifyRunner(ctx, clientFor(r), r); err != nil {
+					errs = append(errs, err)
 					continue
 				}
 				fmt.Fprintf(a.out, "runner %q: can manage runners in %s\n", r.Name, r.Scope())
@@ -242,6 +228,26 @@ func (a *app) configInit(o initOpts) error {
 		return err
 	}
 	fmt.Fprintf(a.out, "wrote %s\nnext: ghsr config check, then ghsr up\n", a.configPath)
+	return nil
+}
+
+// verifyRunner checks the credential can manage runners where r serves and
+// that ghsr up won't refuse it as public.
+func verifyRunner(ctx context.Context, gh *github.Client, r config.Runner) error {
+	if _, err := gh.ListRunners(ctx, r.Scope()); err != nil {
+		return fmt.Errorf("runner %q: %w%s", r.Name, err, r.PermissionHint())
+	}
+	if r.Organization != "" {
+		g, err := gh.RunnerGroupByName(ctx, r.Organization, r.RunnerGroup)
+		if err != nil {
+			return fmt.Errorf("runner %q: %w", r.Name, err)
+		}
+		if g.AllowsPublicRepositories && !r.AllowPublic {
+			return fmt.Errorf("runner %q: runner group %q allows public repositories; ghsr up will refuse it unless you turn that off or set allow_public: true", r.Name, g.Name)
+		}
+	} else if private, err := gh.RepoIsPrivate(ctx, r.Repository); err == nil && !private && !r.AllowPublic {
+		return fmt.Errorf("runner %q: %s is public; ghsr up will refuse it unless allow_public: true", r.Name, r.Repository)
+	}
 	return nil
 }
 
