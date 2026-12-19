@@ -29,6 +29,9 @@ jobs:
       - run: go vet ./...
       - run: go vet -tags e2e ./...
       - run: go test -race ./...
+      # systemd-creds needs root: encrypt and decrypt a credential for real.
+      - if: runner.os == 'Linux'
+        run: sudo env "PATH=$PATH" "GOCACHE=$(go env GOCACHE)" "GOMODCACHE=$(go env GOMODCACHE)" go test -run TestRealSystemdCreds -v ./internal/secret/
       - run: go build ./cmd/ghsr
 
   # Real Docker, real job containers, real per-job firewall: builds the

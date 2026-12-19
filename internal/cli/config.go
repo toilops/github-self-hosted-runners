@@ -23,6 +23,7 @@ type initOpts struct {
 	appID          int64
 	installationID int64
 	keyFile        string
+	keySecret      string
 	tokenFile      string
 	tokenEnv       string
 	force          bool
@@ -35,7 +36,11 @@ auth:
   github_app:
     app_id: {{ .AppID }}
     installation_id: {{ .InstallationID }}
-    private_key_file: {{ q .KeyFile }}   # chmod 600
+{{- if .KeySecret }}
+    private_key_secret: {{ q .KeySecret }}
+{{- else }}
+    private_key_file: {{ q .KeyFile }}   # chmod 600; or encrypt it: ghsr secret import
+{{- end }}
 {{- else }}
   # Fine-grained personal access token. A GitHub App is better for
   # long-running hosts: see the README, "Credentials".
@@ -102,6 +107,7 @@ func (a *app) configCmd() *cobra.Command {
 	f.Int64Var(&o.appID, "app-id", 0, "GitHub App ID")
 	f.Int64Var(&o.installationID, "installation-id", 0, "GitHub App installation ID")
 	f.StringVar(&o.keyFile, "key", "", "GitHub App private key file (.pem)")
+	f.StringVar(&o.keySecret, "key-secret", "", "GitHub App private key already stored with ghsr secret import (e.g. systemd-creds:ghsr-app-key)")
 	f.StringVar(&o.tokenFile, "token-file", "", "file holding a fine-grained PAT")
 	f.StringVar(&o.tokenEnv, "token-env", "", "environment variable holding a PAT")
 	f.BoolVar(&o.force, "force", false, "overwrite an existing config file")
@@ -173,8 +179,8 @@ func (a *app) configInit(o initOpts) error {
 	if creds != 1 {
 		return usageError{errors.New("pass one credential: --app-id with --installation-id and --key, or --token-file, or --token-env")}
 	}
-	if o.appID != 0 && (o.installationID == 0 || o.keyFile == "") {
-		return usageError{errors.New("--app-id needs --installation-id and --key")}
+	if o.appID != 0 && (o.installationID == 0 || (o.keyFile == "") == (o.keySecret == "")) {
+		return usageError{errors.New("--app-id needs --installation-id and one of --key or --key-secret")}
 	}
 	if o.name == "" {
 		o.name = o.org
@@ -210,7 +216,7 @@ func (a *app) configInit(o initOpts) error {
 	var buf strings.Builder
 	if err := starter.Execute(&buf, map[string]any{
 		"Repo": o.repo, "Org": o.org, "Name": o.name, "Labels": strings.Join(labels, ", "), "Count": o.count,
-		"AppID": o.appID, "InstallationID": o.installationID, "KeyFile": o.keyFile,
+		"AppID": o.appID, "InstallationID": o.installationID, "KeyFile": o.keyFile, "KeySecret": o.keySecret,
 		"TokenFile": o.tokenFile, "TokenEnv": o.tokenEnv,
 	}); err != nil {
 		return err

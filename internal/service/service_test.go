@@ -321,3 +321,26 @@ func TestLaunchdLifecycle(t *testing.T) {
 		t.Errorf("start: %q", f.calls)
 	}
 }
+
+func TestSystemdCredentials(t *testing.T) {
+	s := spec(KindSystemdSystem, "/root")
+	s.Credentials = []string{"ghsr-app-key"}
+	data, err := s.Render()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "\nLoadCredentialEncrypted=ghsr-app-key:/etc/credstore.encrypted/ghsr-app-key\n") {
+		t.Errorf("unit:\n%s", data)
+	}
+	for _, k := range []string{KindSystemdUser, KindLaunchd} {
+		s.Kind = k
+		if _, err := s.Render(); err == nil {
+			t.Errorf("%s with systemd credentials rendered", k)
+		}
+	}
+	s.Kind = KindSystemdSystem
+	s.Credentials = []string{"a:b"}
+	if _, err := s.Render(); err == nil {
+		t.Error("bad credential name rendered")
+	}
+}

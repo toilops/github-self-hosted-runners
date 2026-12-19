@@ -129,3 +129,15 @@ func TestDoctorWithoutConfig(t *testing.T) {
 		t.Errorf("doctor: %v\n%s", err, out)
 	}
 }
+
+func TestServiceInstallSecretStoreMismatch(t *testing.T) {
+	a, _, cfg, _ := serviceApp(t)
+	os.WriteFile(cfg, []byte("auth: {github_app: {app_id: 1, installation_id: 2, private_key_secret: systemd-creds:k}}\nrunners: [{name: a, repository: o/r, labels: [x]}]\n"), 0o600)
+	if err := runApp(a, "-c", cfg, "service", "install"); err == nil || !strings.Contains(err.Error(), "need a system unit") {
+		t.Errorf("user unit with systemd-creds: %v", err)
+	}
+	os.WriteFile(cfg, []byte("auth: {github_app: {app_id: 1, installation_id: 2, private_key_secret: keychain:k}}\nrunners: [{name: a, repository: o/r, labels: [x]}]\n"), 0o600)
+	if err := runApp(a, "-c", cfg, "service", "install"); err == nil || !strings.Contains(err.Error(), "macOS only") {
+		t.Errorf("systemd unit with keychain: %v", err)
+	}
+}

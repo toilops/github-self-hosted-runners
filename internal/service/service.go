@@ -18,6 +18,8 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+
+	"github.com/toilops/github-self-hosted-runners/internal/secret"
 )
 
 // Kinds of service.
@@ -59,6 +61,9 @@ type Spec struct {
 	Env map[string]string
 	// Home is the home directory of the account the service runs as.
 	Home string
+	// Credentials are encrypted systemd credentials (in CredStoreDir) that
+	// systemd decrypts for the service into $CREDENTIALS_DIRECTORY.
+	Credentials []string
 }
 
 // Validate checks the fields a unit file depends on.
@@ -81,6 +86,14 @@ func (s Spec) Validate() error {
 		if !envRE.MatchString(k) || strings.ContainsAny(v, "\n\r\x00") {
 			return fmt.Errorf("environment variable %q can't be written to a unit file", k)
 		}
+	}
+	for _, c := range s.Credentials {
+		if !nameRE.MatchString(c) {
+			return fmt.Errorf("credential name %q: use letters, digits, '.', '_' or '-'", c)
+		}
+	}
+	if len(s.Credentials) > 0 && s.Kind != KindSystemdSystem {
+		return errors.New("systemd credentials (systemd-creds:...) need a system unit: sudo ghsr service install --system")
 	}
 	switch s.Kind {
 	case KindSystemdUser, KindLaunchd:
@@ -173,6 +186,10 @@ func (s Spec) systemd() []byte {
 	w("ExecStart=%s up --config %s", sdQuote(s.Binary), sdQuote(s.Config))
 	for _, k := range sortedKeys(s.Env) {
 		w("Environment=%s", sdQuoteEnv(k+"="+s.Env[k]))
+	}
+	for _, c := range s.Credentials {
+		// Decrypted by systemd at start, readable only by this service.
+		w("LoadCredentialEncrypted=%s:%s", c, secret.CredPath(c))
 	}
 	w("Restart=always")
 	w("RestartSec=10")

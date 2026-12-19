@@ -135,3 +135,29 @@ func TestExampleConfigIsValid(t *testing.T) {
 		t.Errorf("runners %+v", c.Runners)
 	}
 }
+
+func TestSecrets(t *testing.T) {
+	const runners = "\nrunners: [{name: a, repository: o/r, labels: [x]}]\n"
+	c, err := Parse([]byte("auth: {github_app: {app_id: 1, installation_id: 2, private_key_secret: systemd-creds:ghsr-app-key}}" + runners))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := c.Secrets(); len(s) != 1 || s[0].String() != "systemd-creds:ghsr-app-key" {
+		t.Errorf("secrets %v", s)
+	}
+	c, err = Parse([]byte("auth: {token: {secret: keychain:ghsr-token}}" + runners))
+	if err != nil || len(c.Secrets()) != 1 {
+		t.Fatalf("%v %v", c, err)
+	}
+	for _, bad := range []string{
+		"auth: {github_app: {app_id: 1, installation_id: 2}}",
+		"auth: {github_app: {app_id: 1, installation_id: 2, private_key_file: k, private_key_secret: keychain:k}}",
+		"auth: {github_app: {app_id: 1, installation_id: 2, private_key_secret: vault:k}}",
+		"auth: {token: {file: t, secret: keychain:t}}",
+		"auth: {token: {secret: 'keychain:a b'}}",
+	} {
+		if _, err := Parse([]byte(bad + runners)); err == nil {
+			t.Errorf("accepted %s", bad)
+		}
+	}
+}

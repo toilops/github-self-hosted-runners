@@ -15,10 +15,14 @@ auth:
     app_id: 123456
     installation_id: 7890123          # from the App's installation URL
     private_key_file: app.pem         # relative to this file; chmod 600
+    # ...or keep the key encrypted (ghsr secret import moves it there):
+    # private_key_secret: systemd-creds:ghsr-app-key   # Linux, system service
+    # private_key_secret: keychain:ghsr-app-key        # macOS
   # ...or a fine-grained personal access token with the same permission:
   # token:
   #   file: token                     # chmod 600
   #   env: GHSR_TOKEN                 # or read it from the environment
+  #   secret: systemd-creds:ghsr-token  # or encrypted (ghsr secret import)
 
 image:
   name: localhost/ghsr-runner         # local image repository (never pulled)

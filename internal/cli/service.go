@@ -11,6 +11,7 @@ import (
 
 	"github.com/spf13/cobra"
 	"github.com/toilops/github-self-hosted-runners/internal/config"
+	"github.com/toilops/github-self-hosted-runners/internal/secret"
 	"github.com/toilops/github-self-hosted-runners/internal/service"
 )
 
@@ -109,8 +110,22 @@ func (a *app) serviceManager(cmd *cobra.Command, o serviceOpts, install bool) (*
 		return nil, err
 	}
 	spec.Env = serviceEnv(spec)
+	if c, err := a.serviceConfig(spec); err == nil {
+		spec.Credentials = systemdCredentials(c)
+	}
 	m.Spec = spec
 	return m, nil
+}
+
+// systemdCredentials are the systemd-creds secrets a config uses.
+func systemdCredentials(c *config.Config) []string {
+	var names []string
+	for _, r := range c.Secrets() {
+		if r.Store == secret.Systemd {
+			names = append(names, r.Name)
+		}
+	}
+	return names
 }
 
 // serviceConfigPath is the config the service will use: the one passed
@@ -190,32 +205,49 @@ func serviceEnv(spec service.Spec) map[string]string {
 	return env
 }
 
-// checkServiceConfig makes sure the service will find a usable config.
-func (a *app) checkServiceConfig(spec service.Spec) error {
-	var c *config.Config
+// serviceConfig loads the config the service will use. Root can't load
+// another user's config (ownership check), so then it is only parsed.
+func (a *app) serviceConfig(spec service.Spec) (*config.Config, error) {
 	cur, _ := user.Current()
-	sameUser := spec.Kind != service.KindSystemdSystem || (cur != nil && cur.Username == spec.User)
-	if sameUser {
-		var err error
-		if c, err = config.Load(spec.Config); err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				return fmt.Errorf("no config at %s; run `ghsr config init` first", spec.Config)
-			}
-			return err
+	if spec.Kind != service.KindSystemdSystem || (cur != nil && cur.Username == spec.User) {
+		c, err := config.Load(spec.Config)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("no config at %s; run `ghsr config init` first", spec.Config)
 		}
-	} else {
-		// Root can't load another user's config (ownership check); parse it
-		// for mistakes and leave the rest to that user.
-		data, err := os.ReadFile(spec.Config)
-		if err != nil {
-			return fmt.Errorf("%w\ncreate it as %s (sudo -u %s ghsr config init ...), or pass -c", err, spec.User, spec.User)
-		}
-		if c, err = config.Parse(data); err != nil {
-			return fmt.Errorf("%s: %w", spec.Config, err)
-		}
+		return c, err
+	}
+	data, err := os.ReadFile(spec.Config)
+	if err != nil {
+		return nil, fmt.Errorf("%w\ncreate it as %s (sudo -u %s ghsr config init ...), or pass -c", err, spec.User, spec.User)
+	}
+	c, err := config.Parse(data)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", spec.Config, err)
+	}
+	return c, nil
+}
+
+// checkServiceConfig makes sure the service will find a usable config and
+// can read its credential.
+func (a *app) checkServiceConfig(spec service.Spec) error {
+	c, err := a.serviceConfig(spec)
+	if err != nil {
+		return err
 	}
 	if c.Auth.Token != nil && c.Auth.Token.Env != "" {
-		return fmt.Errorf("auth.token.env: a service doesn't get your shell's $%s; save the token to a file (chmod 600) and use auth.token.file", c.Auth.Token.Env)
+		return fmt.Errorf("auth.token.env: a service doesn't get your shell's $%s; store the token with `ghsr secret import`, or in a file (chmod 600) with auth.token.file", c.Auth.Token.Env)
+	}
+	for _, r := range c.Secrets() {
+		switch {
+		case r.Store == secret.Systemd && spec.Kind != service.KindSystemdSystem:
+			return fmt.Errorf("%s: systemd credentials need a system unit; run: sudo ghsr service install --system", r)
+		case r.Store == secret.Keychain && spec.Kind != service.KindLaunchd:
+			return fmt.Errorf("%s: the keychain is macOS only; on Linux use systemd-creds:%s (ghsr secret import)", r, r.Name)
+		case r.Store == secret.Systemd:
+			if _, err := os.Stat(secret.CredPath(r.Name)); err != nil {
+				return fmt.Errorf("%s: %w; import it first: sudo ghsr secret import <file> --name %s", r, err, r.Name)
+			}
+		}
 	}
 	return nil
 }
@@ -261,6 +293,9 @@ the unit and restarts the service. ghsr logs shows its output.`,
 			if err != nil {
 				return err
 			}
+			if err := a.checkServiceConfig(m.Spec); err != nil {
+				return err
+			}
 			if printOnly {
 				data, err := m.Spec.Render()
 				if err != nil {
@@ -271,9 +306,6 @@ the unit and restarts the service. ghsr logs shows its output.`,
 			}
 			if m.Spec.Kind == service.KindSystemdSystem && os.Geteuid() != 0 {
 				return errors.New("a system unit needs root: run with sudo, or drop --system to install a user unit")
-			}
-			if err := a.checkServiceConfig(m.Spec); err != nil {
-				return err
 			}
 			if !noStart && m.Spec.Kind != service.KindSystemdSystem {
 				if st, _ := m.State(cmd.Context()); !st.Running {

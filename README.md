@@ -18,6 +18,7 @@ runners.
 - [How it works](#how-it-works)
 - [Quick start](#quick-start)
 - [Credentials](#credentials)
+- [Keeping the key encrypted](#keeping-the-key-encrypted)
 - [Configuration](#configuration)
 - [Keeping the image current](#keeping-the-image-current)
 - [Adding tools to the image](#adding-tools-to-the-image)
@@ -147,6 +148,61 @@ choose the resource owner and repositories, check the permission from the
 table, and set an expiry. Save it to a file with `chmod 600`, or point
 `auth.token.env` at an environment variable (ghsr removes it from its own
 environment once read, so `docker` never inherits it).
+
+### Keeping the key encrypted
+
+A `.pem` with `chmod 600` is readable by root and by anything running as
+you. `ghsr secret import` moves the key (or a token) into encrypted storage
+and points the config at it:
+
+| | Store | Who can read it |
+|---|---|---|
+| Linux | **systemd credentials**: `/etc/credstore.encrypted/ghsr-app-key`, encrypted with the machine's TPM if it has one plus a host key only root can read | systemd decrypts it at start for the ghsr service only (`LoadCredentialEncrypted=`), into a private in-memory directory; root can decrypt it with `systemd-creds` |
+| macOS | **login keychain** (item "ghsr", account `ghsr-app-key`) | you, while your keychain is unlocked (when you're logged in, which is when the LaunchAgent runs) |
+
+**Moving an existing key file (Linux, ghsr running as a root service):**
+
+```sh
+sudo ghsr secret import /root/github_credential --remove-source
+sudo ghsr service install         # adds LoadCredentialEncrypted= and restarts
+sudo ghsr doctor                  # "credential ... key from systemd-creds:ghsr-app-key"
+```
+
+`import` checks the file is a valid key, encrypts it, reads it back to make
+sure, and rewrites the config line that pointed at the file:
+
+```yaml
+    private_key_secret: systemd-creds:ghsr-app-key   # was private_key_file: /root/github_credential
+```
+
+With `--remove-source` it then overwrites and deletes the file (only once the
+config no longer needs it). On SSDs and copy-on-write filesystems old blocks
+can survive an overwrite, so if the file sat on disk for a long time, also
+consider generating a new key in the App settings, importing that, and
+deleting the old one.
+
+**macOS:** the same, without `sudo`; it goes to the keychain:
+
+```sh
+ghsr secret import ~/.config/ghsr/app.pem --remove-source
+ghsr service restart
+```
+
+Notes:
+
+- systemd credentials need a **system** unit (`sudo ghsr service install`,
+  which is what you get as root; add `--system --user ghsr` for a dedicated
+  account). A user unit can't load them, and `ghsr service install`
+  says so.
+- Outside the service, only root can decrypt the credential: run `ghsr up`,
+  `doctor` and `config check` with `sudo`, or let the service do it.
+- With a TPM, the credential only decrypts on this machine. Keep your own
+  backup of the key (or be ready to generate a new one in the App settings).
+- A token works the same way: `sudo ghsr secret import token-file` stores
+  `ghsr-token` and sets `auth.token.secret`.
+- Starting fresh: `ghsr secret import app.pem`, then
+  `ghsr config init ... --app-id N --installation-id N --key-secret systemd-creds:ghsr-app-key`.
+- `ghsr secret delete --name ghsr-app-key` removes it.
 
 ## Configuration
 
@@ -380,6 +436,7 @@ service. It exits non-zero when something would stop jobs from running.
 | `ghsr config check` | Validate the config, test the credential against every runner's scope, check public-repository safety and Docker. |
 | `ghsr up` | Build the image if needed, keep every pool's runners waiting for jobs, update the image on schedule. |
 | `ghsr service install` | Run `ghsr up` in the background: systemd user unit (or `--system`) on Linux, LaunchAgent on macOS. Also `uninstall`, `start`, `stop`, `restart`, `status`. |
+| `ghsr secret import` | Encrypt the App key or a token (systemd credentials on Linux, keychain on macOS) and point the config at it. Also `delete`. |
 | `ghsr logs` | The service's output (`-f` to follow, `-n` lines). |
 | `ghsr doctor` | Check the config, credential, clock, GitHub access, Docker, image, firewall and service, with fixes. |
 | `ghsr status` | Image version and digest, firewall mode and the job containers running now. |
@@ -405,7 +462,6 @@ graceful stop deregisters them. CI runs it on every pull request, plus a build
 of the real image.
 
 Roadmap: a guided `ghsr init` that creates the GitHub App through the App
-manifest flow, keychain storage for credentials, Docker-in-Docker for
-trusted jobs, Sysbox.
+manifest flow, Docker-in-Docker for trusted jobs, Sysbox.
 
 Releases: [RELEASING.md](RELEASING.md).

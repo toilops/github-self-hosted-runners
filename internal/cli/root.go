@@ -24,6 +24,7 @@ import (
 	"github.com/toilops/github-self-hosted-runners/internal/firewall"
 	"github.com/toilops/github-self-hosted-runners/internal/github"
 	"github.com/toilops/github-self-hosted-runners/internal/image"
+	"github.com/toilops/github-self-hosted-runners/internal/secret"
 	"github.com/toilops/github-self-hosted-runners/internal/service"
 	"github.com/toilops/github-self-hosted-runners/internal/supervisor"
 )
@@ -51,6 +52,7 @@ type app struct {
 	configPath  string
 	verbose     bool
 	docker      *docker.CLI
+	secrets     *secret.Store
 	// svc replaces serviceManager in tests.
 	svc func(o serviceOpts, install bool) (*service.Manager, error)
 }
@@ -97,7 +99,7 @@ Get started:
 	root.SetFlagErrorFunc(func(_ *cobra.Command, err error) error { return usageError{err} })
 	root.PersistentFlags().StringVarP(&a.configPath, "config", "c", config.DefaultPath(), "config file ($GHSR_CONFIG)")
 	root.PersistentFlags().BoolVarP(&a.verbose, "verbose", "v", false, "debug logging")
-	root.AddCommand(a.upCmd(), a.downCmd(), a.statusCmd(), a.imageCmd(), a.configCmd(), a.serviceCmd(), a.logsCmd(), a.doctorCmd(), a.versionCmd())
+	root.AddCommand(a.upCmd(), a.downCmd(), a.statusCmd(), a.imageCmd(), a.configCmd(), a.serviceCmd(), a.logsCmd(), a.secretCmd(), a.doctorCmd(), a.versionCmd())
 	return root
 }
 
@@ -127,11 +129,7 @@ func (a *app) loadConfig() (*config.Config, error) {
 func (a *app) clients(c *config.Config) (func(config.Runner) *github.Client, error) {
 	if c.Auth.GitHubApp != nil {
 		app := c.Auth.GitHubApp
-		keyPath := c.Path(app.PrivateKeyFile)
-		if err := github.CheckPrivateFile(keyPath); err != nil {
-			return nil, err
-		}
-		key, err := os.ReadFile(keyPath)
+		key, _, err := a.appKey(c)
 		if err != nil {
 			return nil, err
 		}
@@ -158,20 +156,13 @@ func (a *app) clients(c *config.Config) (func(config.Runner) *github.Client, err
 			return cl
 		}, nil
 	}
-	var tok github.StaticToken
+	tok, _, err := a.token(c)
+	if err != nil {
+		return nil, err
+	}
 	if env := c.Auth.Token.Env; env != "" {
-		tok = github.StaticToken(os.Getenv(env))
-		if tok == "" {
-			return nil, fmt.Errorf("auth.token.env: $%s is empty", env)
-		}
 		// Keep the token out of every child process (docker and its plugins).
 		os.Unsetenv(env)
-	} else {
-		t, err := github.ReadTokenFile(c.Path(c.Auth.Token.File))
-		if err != nil {
-			return nil, err
-		}
-		tok = t
 	}
 	cl := github.NewClient(c.APIURL, tok)
 	return func(config.Runner) *github.Client { return cl }, nil

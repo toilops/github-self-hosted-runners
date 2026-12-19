@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"runtime"
 	"strings"
 	"time"
@@ -136,11 +135,7 @@ func (a *app) doctorGitHub(ctx context.Context, c *config.Config, r *report) {
 	}
 
 	if app := c.Auth.GitHubApp; app != nil {
-		keyPath := c.Path(app.PrivateKeyFile)
-		key, err := os.ReadFile(keyPath)
-		if err == nil {
-			err = github.CheckPrivateFile(keyPath)
-		}
+		key, where, err := a.appKey(c)
 		if err != nil {
 			r.fail("credential", err.Error(), "")
 			return
@@ -155,21 +150,19 @@ func (a *app) doctorGitHub(ctx context.Context, c *config.Config, r *report) {
 			r.fail("credential", fmt.Sprintf("GitHub App %d: %v", app.AppID, err), "check app_id matches the App the private key was generated for")
 			return
 		}
-		r.ok("credential", fmt.Sprintf("GitHub App %q (id %d, owner %s), key %s", got.Slug, got.ID, got.Owner.Login, keyPath))
-	} else if t := c.Auth.Token; t != nil && t.File != "" {
-		if _, err := github.ReadTokenFile(c.Path(t.File)); err != nil {
+		r.ok("credential", fmt.Sprintf("GitHub App %q (id %d, owner %s), key from %s", got.Slug, got.ID, got.Owner.Login, where))
+	} else if t := c.Auth.Token; t != nil {
+		_, where, err := a.token(c)
+		if err != nil {
 			r.fail("credential", err.Error(), "")
 			return
 		}
-		r.ok("credential", "personal access token in "+c.Path(t.File))
-	} else if t != nil && t.Env != "" {
-		if os.Getenv(t.Env) == "" {
-			r.fail("credential", "$"+t.Env+" is empty in this shell", "")
-			return
+		if t.Env != "" {
+			r.warn("credential", "personal access token in "+where, "the background service can't read your shell's variables; use auth.token.file or auth.token.secret to run it as a service")
+		} else {
+			r.ok("credential", "personal access token from "+where)
 		}
-		r.warn("credential", "personal access token in $"+t.Env, "the background service can't read your shell's variables; use auth.token.file to run it as a service")
 	}
-
 	clientFor, err := a.clients(c)
 	if err != nil {
 		r.fail("credential", err.Error(), "")
