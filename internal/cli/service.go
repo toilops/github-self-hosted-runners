@@ -27,7 +27,7 @@ func (o *serviceOpts) flags(cmd *cobra.Command, install bool) {
 		help := "use the system unit (/etc/systemd/system) instead of your user unit"
 		if install {
 			help = "install a system unit in /etc/systemd/system (needs root) instead of a user unit"
-			f.StringVar(&o.user, "user", "", "account a system unit runs as (default: the user who ran sudo)")
+			f.StringVar(&o.user, "user", "", "account a system unit runs as, e.g. a dedicated user in the docker group (default: the current user, root under sudo)")
 		}
 		f.BoolVar(&o.system, "system", false, help)
 	}
@@ -72,15 +72,11 @@ func (a *app) serviceManager(cmd *cobra.Command, o serviceOpts, install bool) (*
 	}
 	switch spec.Kind {
 	case service.KindSystemdSystem:
+		// Default: whoever runs this (root under sudo), with the config
+		// that account would use. --user picks a dedicated account.
 		spec.User = o.user
 		if spec.User == "" {
-			spec.User = os.Getenv("SUDO_USER")
-		}
-		if spec.User == "" && !install {
-			spec.User = cur.Username // only needed to render; the file decides
-		}
-		if spec.User == "" {
-			return nil, usageError{errors.New("pass --user: the account the service runs as (one in the docker group; not root)")}
+			spec.User = cur.Username
 		}
 		u, err := user.Lookup(spec.User)
 		if err != nil {

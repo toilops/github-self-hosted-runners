@@ -352,6 +352,11 @@ ghsr logs -f --system                      # needs the systemd-journal or adm gr
 The system unit is `/etc/systemd/system/ghsr.service`, starts at boot after
 Docker, and uses `~ghsr/.config/ghsr/config.yaml` unless you pass `-c`.
 
+Already running ghsr as root with `/etc/ghsr/config.yaml`? Run
+`sudo ghsr service install` (no flags): as root it installs a system unit
+that runs as root with that config. A dedicated account is still the safer
+choice.
+
 ## Troubleshooting
 
 ```sh
