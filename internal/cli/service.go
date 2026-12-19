@@ -59,14 +59,12 @@ type serviceOpts struct {
 func (o *serviceOpts) flags(cmd *cobra.Command, install bool) {
 	f := cmd.Flags()
 	f.StringVar(&o.name, "name", service.DefaultName, "service name, to run more than one config")
-	if runtime.GOOS == "linux" {
-		help := "use the system unit (/etc/systemd/system) instead of your user unit"
-		if install {
-			help = "install a system unit in /etc/systemd/system (needs root) instead of a user unit"
-			f.StringVar(&o.user, "user", "", "account a system unit runs as, e.g. a dedicated user in the docker group (default: the current user, root under sudo)")
-		}
-		f.BoolVar(&o.system, "system", false, help)
+	help := "Linux: use the system unit (/etc/systemd/system) instead of your user unit"
+	if install {
+		help = "Linux: install a system unit in /etc/systemd/system (needs root) instead of a user unit"
+		f.StringVar(&o.user, "user", "", "Linux: account a system unit runs as, e.g. a dedicated user in the docker group (default: the current user, root under sudo)")
 	}
+	f.BoolVar(&o.system, "system", false, help)
 }
 
 func unitName(name string) string {
@@ -93,6 +91,9 @@ func (a *app) serviceManager(cmd *cobra.Command, o serviceOpts, install bool) (*
 		spec.Kind = service.KindLaunchd
 		if h.euid == 0 {
 			return nil, errors.New("on macOS ghsr runs as a LaunchAgent for your own account: run this without sudo")
+		}
+		if o.system || o.user != "" {
+			return nil, usageError{errors.New("--system and --user are for Linux; on macOS ghsr runs as a LaunchAgent for your own account")}
 		}
 	case "linux":
 		spec.Kind = service.KindSystemdUser

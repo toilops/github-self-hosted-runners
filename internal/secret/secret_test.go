@@ -36,19 +36,25 @@ func (f *fakeKeychain) run(_ context.Context, stdin []byte, name string, args ..
 	}
 	switch args[0] {
 	case "-i":
-		fields := strings.Fields(string(stdin))
-		get := func(flag string) string {
-			for i, f := range fields {
-				if f == flag {
-					return fields[i+1]
-				}
+		for _, line := range strings.Split(strings.TrimSpace(string(stdin)), "\n") {
+			// Like security's own reader, which splits long lines.
+			if len(line) > 4000 {
+				return nil, errors.New("security: unknown command")
 			}
-			return ""
+			fields := strings.Fields(line)
+			get := func(flag string) string {
+				for i, f := range fields {
+					if f == flag {
+						return fields[i+1]
+					}
+				}
+				return ""
+			}
+			if fields[0] != "add-generic-password" || get("-s") != KeychainService {
+				return nil, errors.New("bad command " + line)
+			}
+			f.items[get("-a")] = get("-w")
 		}
-		if fields[0] != "add-generic-password" || get("-s") != KeychainService {
-			return nil, errors.New("bad command " + string(stdin))
-		}
-		f.items[get("-a")] = get("-w")
 		return nil, nil
 	case "find-generic-password":
 		if strings.Contains(strings.Join(args, " "), "-w") {
@@ -77,7 +83,7 @@ func TestKeychainRoundTrip(t *testing.T) {
 	if err := s.Write(ctx, r, []byte(pem)); err != nil {
 		t.Fatal(err)
 	}
-	if got := kc.items["ghsr-app-key"]; got != base64.StdEncoding.EncodeToString([]byte(pem)) {
+	if got := kc.items["ghsr-app-key"]; got != "ghsr:1:"+base64.StdEncoding.EncodeToString([]byte(pem)) {
 		t.Errorf("stored %q", got)
 	}
 	got, err := s.Read(ctx, r)
@@ -89,6 +95,37 @@ func TestKeychainRoundTrip(t *testing.T) {
 	}
 	if _, err := s.Read(ctx, r); !errors.Is(err, ErrNotFound) {
 		t.Errorf("read after delete: %v", err)
+	}
+}
+
+func TestKeychainLargeValueInParts(t *testing.T) {
+	kc := &fakeKeychain{items: map[string]string{}}
+	s := &Store{Run: kc.run}
+	ctx := context.Background()
+	r := Ref{Keychain, "big"}
+	big := strings.Repeat("0123456789abcdef", 400) // 6400 bytes, 8536 base64
+	if err := s.Write(ctx, r, []byte(big)); err != nil {
+		t.Fatal(err)
+	}
+	if len(kc.items) != 5 || !strings.HasPrefix(kc.items["big"], "ghsr:5:") || kc.items["big.part4"] == "" {
+		t.Errorf("items %d, head %.10q", len(kc.items), kc.items["big"])
+	}
+	got, err := s.Read(ctx, r)
+	if err != nil || string(got) != big {
+		t.Fatalf("read %d bytes, %v", len(got), err)
+	}
+	// A smaller value replaces it and the extra parts go.
+	if err := s.Write(ctx, r, []byte("small")); err != nil {
+		t.Fatal(err)
+	}
+	if len(kc.items) != 1 {
+		t.Errorf("leftover parts: %d items", len(kc.items))
+	}
+	if err := s.Write(ctx, r, []byte(big)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Delete(ctx, r); err != nil || len(kc.items) != 0 {
+		t.Errorf("delete left %d items: %v", len(kc.items), err)
 	}
 }
 

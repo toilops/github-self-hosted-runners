@@ -23,8 +23,10 @@ func memKeychain() *secret.Store {
 	return &secret.Store{Run: func(_ context.Context, stdin []byte, _ string, args ...string) ([]byte, error) {
 		switch args[0] {
 		case "-i":
-			f := strings.Fields(string(stdin))
-			items[f[5]] = f[len(f)-1] // -a NAME ... -w VALUE
+			for _, line := range strings.Split(strings.TrimSpace(string(stdin)), "\n") {
+				f := strings.Fields(line)
+				items[f[5]] = f[len(f)-1] // -a NAME ... -w VALUE
+			}
 			return nil, nil
 		case "find-generic-password":
 			if v, ok := items[args[4]]; ok {

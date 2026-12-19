@@ -163,14 +163,27 @@ func (s *Store) Read(ctx context.Context, r Ref) ([]byte, error) {
 		}
 		return data, nil
 	case Keychain:
-		out, err := s.run(ctx, nil, "security", "find-generic-password", "-s", KeychainService, "-a", r.Name, "-w")
+		head, err := s.keychainGet(ctx, r.Name)
 		if errors.Is(err, ErrNotFound) {
 			return nil, fmt.Errorf("%s: %w in the login keychain (import it with: ghsr secret import <file> --name %s)", r, ErrNotFound, r.Name)
 		}
 		if err != nil {
 			return nil, err
 		}
-		data, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(out)))
+		n, first, err := parseHead(head)
+		if err != nil {
+			return nil, fmt.Errorf("%s: keychain item is not one ghsr wrote", r)
+		}
+		var b strings.Builder
+		b.WriteString(first)
+		for i := 1; i < n; i++ {
+			part, err := s.keychainGet(ctx, partName(r.Name, i))
+			if err != nil {
+				return nil, fmt.Errorf("%s: part %d of %d: %w", r, i+1, n, err)
+			}
+			b.WriteString(part)
+		}
+		data, err := base64.StdEncoding.DecodeString(b.String())
 		if err != nil {
 			return nil, fmt.Errorf("%s: keychain item is not one ghsr wrote", r)
 		}
@@ -207,13 +220,72 @@ func (s *Store) Write(ctx context.Context, r Ref, data []byte) error {
 		return os.Rename(tmp, s.credPath(r.Name))
 	case Keychain:
 		// security -i reads commands from stdin, keeping the value out of
-		// the process list. Stored base64 so a PEM's newlines survive.
-		cmd := fmt.Sprintf("add-generic-password -U -s %s -a %s -l %s -D %s -w %s\n",
-			KeychainService, r.Name, "ghsr:"+r.Name, "ghsr-secret", base64.StdEncoding.EncodeToString(data))
-		_, err := s.run(ctx, []byte(cmd), "security", "-i")
-		return err
+		// the process list. Its line reader splits long lines (about 4 KB),
+		// so the base64 value is stored in parts of keychainChunk chars:
+		// the item <name> holds "ghsr:<parts>:<first part>", and <name>.part<i>
+		// the rest.
+		oldParts := 0
+		if head, err := s.keychainGet(ctx, r.Name); err == nil {
+			oldParts, _, _ = parseHead(head)
+		}
+		enc := base64.StdEncoding.EncodeToString(data)
+		var chunks []string
+		for len(enc) > keychainChunk {
+			chunks, enc = append(chunks, enc[:keychainChunk]), enc[keychainChunk:]
+		}
+		chunks = append(chunks, enc)
+		var cmds strings.Builder
+		for i, c := range chunks {
+			account := partName(r.Name, i)
+			if i == 0 {
+				c = fmt.Sprintf("%s%d:%s", headPrefix, len(chunks), c)
+			}
+			fmt.Fprintf(&cmds, "add-generic-password -U -s %s -a %s -l %s -D %s -w %s\n", KeychainService, account, "ghsr:"+account, "ghsr-secret", c)
+		}
+		if _, err := s.run(ctx, []byte(cmds.String()), "security", "-i"); err != nil {
+			return err
+		}
+		for i := len(chunks); i < oldParts; i++ {
+			_, _ = s.run(ctx, nil, "security", "delete-generic-password", "-s", KeychainService, "-a", partName(r.Name, i))
+		}
+		return nil
 	}
 	return fmt.Errorf("unknown secret store %q", r.Store)
+}
+
+// keychainChunk is the most base64 characters ghsr puts in one keychain
+// item, well under security -i's line limit.
+const keychainChunk = 2048
+
+const headPrefix = "ghsr:"
+
+func partName(name string, i int) string {
+	if i == 0 {
+		return name
+	}
+	return fmt.Sprintf("%s.part%d", name, i)
+}
+
+// parseHead reads "ghsr:<parts>:<first part>".
+func parseHead(head string) (parts int, first string, err error) {
+	rest, ok := strings.CutPrefix(head, headPrefix)
+	if !ok {
+		return 0, "", errors.New("no ghsr header")
+	}
+	n, first, ok := strings.Cut(rest, ":")
+	parts, err = strconv.Atoi(n)
+	if !ok || err != nil || parts < 1 || parts > 64 {
+		return 0, "", errors.New("bad ghsr header")
+	}
+	return parts, first, nil
+}
+
+func (s *Store) keychainGet(ctx context.Context, account string) (string, error) {
+	out, err := s.run(ctx, nil, "security", "find-generic-password", "-s", KeychainService, "-a", account, "-w")
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(out)), nil
 }
 
 // MinSystemd is the first systemd with systemd-creds and
@@ -261,7 +333,16 @@ func (s *Store) Delete(ctx context.Context, r Ref) error {
 		}
 		return err
 	case Keychain:
+		parts := 1
+		if head, err := s.keychainGet(ctx, r.Name); err == nil {
+			if n, _, err := parseHead(head); err == nil {
+				parts = n
+			}
+		}
 		_, err := s.run(ctx, nil, "security", "delete-generic-password", "-s", KeychainService, "-a", r.Name)
+		for i := 1; i < parts; i++ {
+			_, _ = s.run(ctx, nil, "security", "delete-generic-password", "-s", KeychainService, "-a", partName(r.Name, i))
+		}
 		return err
 	}
 	return fmt.Errorf("unknown secret store %q", r.Store)
