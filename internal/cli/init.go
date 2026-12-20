@@ -19,7 +19,9 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -118,13 +120,31 @@ from that computer while ghsr waits; it prints the command.`,
 	f.IntVar(&o.port, "port", 0, "local port for the browser steps (default: any free port)")
 	f.BoolVar(&o.noBrowser, "no-browser", false, "print the links instead of opening a browser")
 	f.BoolVar(&o.force, "force", false, "overwrite an existing config file")
-	f.DurationVar(&o.timeout, "timeout", 30*time.Minute, "give up waiting for the browser steps after this long")
+	f.DurationVar(&o.timeout, "timeout", 30*time.Minute, "how long to wait for each browser step (creating the App, installing it)")
 	return cmd
 }
 
-var repoRE = regexp.MustCompile(`^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$`)
+var (
+	repoRE  = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9._-]{1,100}$`)
+	loginRE = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$`)
+)
 
-func (a *app) guidedInit(ctx context.Context, o guidedOpts) error {
+// Bounds on the steps that don't wait for a person.
+const (
+	lookupTimeout   = 30 * time.Second
+	exchangeTimeout = time.Minute
+	keyStoreTimeout = 2 * time.Minute
+)
+
+// waitErr says why a browser step ended without its result.
+func waitErr(ctx context.Context) string {
+	if errors.Is(context.Cause(ctx), context.Canceled) {
+		return "interrupted"
+	}
+	return "timed out"
+}
+
+func (a *app) guidedInit(parent context.Context, o guidedOpts) error {
 	h := a.guideHooks()
 	if o.repo == "" && o.org == "" {
 		if !h.interactive {
@@ -143,36 +163,45 @@ func (a *app) guidedInit(ctx context.Context, o guidedOpts) error {
 		return usageError{errors.New("pass --repo owner/name or --org name")}
 	}
 	if o.repo != "" && !repoRE.MatchString(o.repo) {
-		return usageError{fmt.Errorf("--repo %q: write it as owner/name", o.repo)}
+		return usageError{fmt.Errorf("repository %q: write it as owner/name", o.repo)}
+	}
+	if o.org != "" && !loginRE.MatchString(o.org) {
+		return usageError{fmt.Errorf("organization %q isn't a valid GitHub account name", o.org)}
+	}
+	if o.appOwner != "" && o.appOwner != "user" && o.appOwner != "org" {
+		return usageError{fmt.Errorf("--app-owner %q: use user or org", o.appOwner)}
+	}
+	if o.timeout <= 0 {
+		return usageError{errors.New("--timeout must be positive")}
 	}
 	if _, err := os.Stat(a.configPath); err == nil && !o.force {
 		return fmt.Errorf("%s already exists; pass --force to replace it, or -c to write another file", a.configPath)
 	}
-	store, err := a.pickKeyStore(ctx, o.keyStore)
+	store, err := a.pickKeyStore(parent, o.keyStore)
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(ctx, o.timeout)
-	defer cancel()
 
 	api := github.NewClient(h.apiURL, nil)
 	owner, appOrg := o.org, o.org
 	if o.repo != "" {
 		owner, _, _ = strings.Cut(o.repo, "/")
-		switch o.appOwner {
-		case "org":
+		ctx, cancel := context.WithTimeout(parent, lookupTimeout)
+		typ, err := api.AccountType(ctx, owner)
+		cancel()
+		switch {
+		case err == nil && typ == "Organization" && o.appOwner == "user":
+			return usageError{fmt.Errorf("%s is an organization: a private App for its repositories must belong to it, so --app-owner user can't work", owner)}
+		case err == nil && typ != "Organization" && o.appOwner == "org":
+			return usageError{fmt.Errorf("%s is a user account, not an organization; drop --app-owner org", owner)}
+		case err == nil && typ == "Organization":
 			appOrg = owner
-		case "user":
-		case "":
-			typ, err := api.AccountType(ctx, owner)
-			if err != nil {
-				return fmt.Errorf("looking up %s on GitHub: %w; pass --app-owner user or --app-owner org", owner, err)
-			}
-			if typ == "Organization" {
-				appOrg = owner
-			}
+		case err == nil:
+		case o.appOwner == "org":
+			appOrg = owner
+		case o.appOwner == "user":
 		default:
-			return usageError{fmt.Errorf("--app-owner %q: use user or org", o.appOwner)}
+			return fmt.Errorf("looking up %s on GitHub: %w; pass --app-owner user or --app-owner org", owner, err)
 		}
 	}
 	if o.appName == "" {
@@ -188,13 +217,14 @@ func (a *app) guidedInit(ctx context.Context, o guidedOpts) error {
 	if o.repo != "" {
 		homepage = h.webURL + "/" + o.repo
 	}
+	// No setup_url: it would stay on the App and send later installs to a
+	// port nothing listens on. The installation is found by polling.
 	m := github.Manifest{
 		Name:               o.appName,
 		URL:                homepage,
 		Description:        "Registers just-in-time self-hosted runners for ghsr (github.com/toilops/github-self-hosted-runners).",
 		HookAttributes:     github.HookAttributes{URL: homepage, Active: false},
 		RedirectURL:        base + "/created",
-		SetupURL:           base + "/installed",
 		Public:             false,
 		DefaultPermissions: github.RunnerPermissions(o.org != ""),
 		DefaultEvents:      []string{},
@@ -211,10 +241,12 @@ func (a *app) guidedInit(ctx context.Context, o guidedOpts) error {
 	if o.org != "" {
 		perm = "organization Self-hosted runners (read and write)"
 	}
+	_, port, _ := net.SplitHostPort(ln.Addr().String())
 	flow := &manifestFlow{
 		postURL: github.ManifestPostURL(h.webURL, appOrg, state), manifest: string(manifest),
 		appName: o.appName, permission: perm, owner: owner, state: state,
-		created: make(chan string, 1), installed: make(chan struct{}, 1),
+		hosts:   []string{"127.0.0.1:" + port, "localhost:" + port},
+		created: make(chan string, 1),
 	}
 	srv := &http.Server{Handler: flow, ReadHeaderTimeout: 10 * time.Second}
 	go srv.Serve(ln)
@@ -224,50 +256,60 @@ func (a *app) guidedInit(ctx context.Context, o guidedOpts) error {
 	if appOrg != "" {
 		signIn = "an owner of the " + appOrg + " organization"
 	}
+	appsPage := h.webURL + "/settings/apps"
+	if appOrg != "" {
+		appsPage = h.webURL + "/organizations/" + appOrg + "/settings/apps"
+	}
 	fmt.Fprintf(a.out, "\nStep 1 of 3: create the GitHub App\n  Open %s/ in a browser signed in to GitHub as %s,\n  click \"Continue to GitHub\", then \"Create GitHub App for ...\".\n", base, signIn)
 	useBrowser := os.Getenv("SSH_CONNECTION") == "" && !o.noBrowser && h.openBrowser != nil
 	if !useBrowser || h.openBrowser(base+"/") != nil {
 		useBrowser = false
-		_, port, _ := net.SplitHostPort(ln.Addr().String())
 		fmt.Fprintf(a.out, "  Browser on another computer? Forward the port from there first:\n    ssh -L %s:127.0.0.1:%s %s\n", port, port, sshTarget())
 	}
-	fmt.Fprintln(a.out, "  waiting for GitHub...")
+	fmt.Fprintf(a.out, "  waiting for GitHub (up to %s)...\n", o.timeout)
 	h.listening(base)
 
 	var code string
+	ctx, cancel := context.WithTimeout(parent, o.timeout) // each browser step has its own deadline
 	select {
 	case code = <-flow.created:
 	case <-ctx.Done():
-		return fmt.Errorf("no App was created (%w); run ghsr init again when ready", context.Cause(ctx))
 	}
+	why := waitErr(ctx)
+	cancel()
+	if code == "" {
+		return fmt.Errorf("no App was created (%s); run ghsr init again when ready", why)
+	}
+
+	// The code is good for an hour: exchange it on its own deadline, not
+	// what is left of the wait's.
+	ctx, cancel = context.WithTimeout(parent, exchangeTimeout)
 	creds, err := api.ConvertManifest(ctx, code)
+	cancel()
 	if err != nil {
-		return fmt.Errorf("fetching the new App's key from GitHub: %w", err)
+		return fmt.Errorf("GitHub created the App, but ghsr couldn't fetch its ID and key: %w\nOpen %s, then either delete the App and run ghsr init again, or generate a private key there, install the App, and use ghsr config init", err, appsPage)
 	}
 	fmt.Fprintf(a.out, "  created App %q (ID %d): %s\n", creds.Name, creds.ID, creds.HTMLURL)
 	if !strings.EqualFold(creds.Owner.Login, owner) {
 		return fmt.Errorf("the App was created under %s, but the runners serve %s, and a private App can only be installed on its owner. Delete it (%s, Advanced) and run ghsr init again signed in as %s", creds.Owner.Login, owner, creds.HTMLURL, signIn)
 	}
 
+	ctx, cancel = context.WithTimeout(parent, keyStoreTimeout)
 	ref, keyFile, err := a.saveAppKey(ctx, store, o.secretName, creds)
+	cancel()
 	if err != nil {
 		return err
 	}
-	keyArg := "--key-secret " + ref
-	if keyFile != "" {
-		keyArg = "--key " + keyFile
-	}
-	scopeArg := "--org " + o.org
-	if o.repo != "" {
-		scopeArg = "--repo " + o.repo
+	finish := func(installationID string) string {
+		return "  " + a.finishCommand(o, creds.ID, installationID, ref, keyFile)
 	}
 
 	installURL := fmt.Sprintf("%s/apps/%s/installations/new/permissions?target_id=%d", h.webURL, creds.Slug, creds.Owner.ID)
-	choose := "the repositories you like (ghsr's tokens only touch the organization's runner settings)"
-	if o.repo != "" {
-		choose = "\"Only select repositories\" and pick " + o.repo
+	choose := "\"Only select repositories\" and pick " + o.repo
+	if o.org != "" {
+		choose = "\"Only select repositories\" and pick any one: organization runners need no access to repositories"
 	}
-	fmt.Fprintf(a.out, "\nStep 2 of 3: install the App on %s\n  Open %s\n  and choose %s, then Install.\n  waiting for the installation...\n", owner, installURL, choose)
+	fmt.Fprintf(a.out, "\nStep 2 of 3: install the App on %s\n  Open %s\n  and choose %s, then Install.\n  waiting for the installation (up to %s)...\n", owner, installURL, choose, o.timeout)
 	if useBrowser {
 		_ = h.openBrowser(installURL)
 	}
@@ -275,10 +317,12 @@ func (a *app) guidedInit(ctx context.Context, o guidedOpts) error {
 	if err != nil {
 		return err
 	}
-	inst, err := waitInstallation(ctx, src, owner, flow.installed, h.pollEvery)
+	ctx, cancel = context.WithTimeout(parent, o.timeout) // each browser step has its own deadline
+	inst, err := waitInstallation(ctx, src, owner, h.pollEvery)
+	cancel()
 	if err != nil {
-		return fmt.Errorf("%w\nThe App and its key are kept. Install it at %s, then finish with:\n  ghsr config init %s --app-id %d --installation-id <the number at the end of the installation's URL> %s",
-			err, installURL, scopeArg, creds.ID, keyArg)
+		return fmt.Errorf("%w\nThe App and its key are kept. Install it at %s, then finish with:\n%s",
+			err, installURL, finish("<the number at the end of the installation's URL>"))
 	}
 	fmt.Fprintf(a.out, "  installed on %s (installation %d)\n", inst.Account.Login, inst.ID)
 
@@ -287,10 +331,14 @@ func (a *app) guidedInit(ctx context.Context, o guidedOpts) error {
 		repo: o.repo, org: o.org, name: o.name, labels: o.labels, count: o.count,
 		appID: creds.ID, installationID: inst.ID, keyFile: keyFile, keySecret: ref, force: o.force, apiURL: nonDefault(h.apiURL),
 	}); err != nil {
-		return err
+		return fmt.Errorf("writing the config: %w\nThe App is installed and its key kept. Once that is fixed, finish with:\n%s",
+			err, finish(fmt.Sprint(inst.ID)))
 	}
 	fmt.Fprintf(a.out, "  wrote %s\n", a.configPath)
-	if err := a.checkRunners(ctx); err != nil {
+	ctx, cancel = context.WithTimeout(parent, checkTimeout)
+	err = a.checkRunners(ctx)
+	cancel()
+	if err != nil {
 		return fmt.Errorf("the config is written, but: %w\nFix it on GitHub (%s), then run: ghsr config check", err, installURL)
 	}
 
@@ -310,6 +358,48 @@ func (a *app) guidedInit(ctx context.Context, o guidedOpts) error {
 	}
 	fmt.Fprintf(a.out, "\nDone. Jobs with runs-on: [%s] will run here once ghsr is up.\n%s\n", labels, next)
 	return nil
+}
+
+// finishCommand is the ghsr config init line that does step 3 by hand.
+func (a *app) finishCommand(o guidedOpts, appID int64, installationID, ref, keyFile string) string {
+	args := []string{"ghsr config init"}
+	if a.configPath != config.DefaultPath() {
+		args = append(args, "-c", shellQuote(a.configPath))
+	}
+	if o.repo != "" {
+		args = append(args, "--repo", o.repo)
+	} else {
+		args = append(args, "--org", o.org)
+	}
+	if o.name != "" {
+		args = append(args, "--name", shellQuote(o.name))
+	}
+	if o.labels != "" {
+		args = append(args, "--labels", shellQuote(o.labels))
+	}
+	if o.count != 1 {
+		args = append(args, "--count", fmt.Sprint(o.count))
+	}
+	args = append(args, "--app-id", fmt.Sprint(appID), "--installation-id", installationID)
+	if keyFile != "" {
+		args = append(args, "--key", shellQuote(keyFile))
+	} else {
+		args = append(args, "--key-secret", ref)
+	}
+	if o.force {
+		args = append(args, "--force")
+	}
+	return strings.Join(args, " ")
+}
+
+// shellQuote quotes s for a POSIX shell when it needs it.
+func shellQuote(s string) string {
+	if s != "" && !strings.ContainsFunc(s, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("-_./,:@+=", r))
+	}) {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 // checkRunners tests the written config the way config check does.
@@ -414,12 +504,20 @@ func (a *app) storeKeySecret(ctx context.Context, store, name string, appID int6
 	if err != nil {
 		return "", usageError{err}
 	}
-	// Never replace a key another config may still use: pick a new name.
-	if _, err := s.Read(ctx, r); err == nil {
+	// Never replace a key another config may still use. Only "not found"
+	// means the name is free: a locked keychain or a credential that no
+	// longer decrypts may still be some service's key.
+	if _, err := s.Read(ctx, r); !errors.Is(err, secret.ErrNotFound) {
 		if explicit {
-			return "", fmt.Errorf("%s already exists; choose another --secret-name, or delete it with ghsr secret delete", r)
+			if err == nil {
+				return "", fmt.Errorf("%s already exists; choose another --secret-name, or delete it with ghsr secret delete", r)
+			}
+			return "", fmt.Errorf("can't tell whether %s already exists, so not writing it: %w", r, err)
 		}
 		r.Name = fmt.Sprintf("%s-%d", defaultKeyName, appID)
+		if _, err := s.Read(ctx, r); !errors.Is(err, secret.ErrNotFound) {
+			return "", fmt.Errorf("%s and %s:%s are both taken or unreadable; pass --secret-name", store+":"+defaultKeyName, store, r.Name)
+		}
 	}
 	if err := s.Write(ctx, r, pem); err != nil {
 		return "", err
@@ -435,9 +533,8 @@ func (a *app) storeKeySecret(ctx context.Context, store, name string, appID int6
 }
 
 // waitInstallation polls the App's installations until it is installed on
-// owner. GitHub's redirect to /installed only makes it look sooner: the
-// installation is always confirmed through the API.
-func waitInstallation(ctx context.Context, src *github.AppTokenSource, owner string, installed <-chan struct{}, every time.Duration) (*github.Installation, error) {
+// owner.
+func waitInstallation(ctx context.Context, src *github.AppTokenSource, owner string, every time.Duration) (*github.Installation, error) {
 	t := time.NewTicker(every)
 	defer t.Stop()
 	var lastErr error
@@ -451,11 +548,10 @@ func waitInstallation(ctx context.Context, src *github.AppTokenSource, owner str
 		}
 		select {
 		case <-ctx.Done():
-			if lastErr != nil {
-				return nil, fmt.Errorf("the App wasn't installed on %s in time (last error: %v)", owner, lastErr)
+			if lastErr != nil && !errors.Is(lastErr, context.Canceled) && !errors.Is(lastErr, context.DeadlineExceeded) {
+				return nil, fmt.Errorf("waiting for the App to be installed on %s %s (last error: %v)", owner, waitErr(ctx), lastErr)
 			}
-			return nil, fmt.Errorf("the App wasn't installed on %s in time", owner)
-		case <-installed:
+			return nil, fmt.Errorf("waiting for the App to be installed on %s %s", owner, waitErr(ctx))
 		case <-t.C:
 		}
 	}
@@ -467,8 +563,13 @@ type manifestFlow struct {
 	postURL, manifest   string
 	appName, permission string
 	owner, state        string
-	created             chan string
-	installed           chan struct{}
+	// hosts are the Host headers the page answers to: the listener's own
+	// address, so a DNS-rebinding page can't read the state or post a code.
+	hosts   []string
+	created chan string
+	// done is set by the first valid redirect from GitHub: the start page
+	// then stops offering to create a second App.
+	done atomic.Bool
 }
 
 var startPage = template.Must(template.New("start").Parse(`<!doctype html>
@@ -477,7 +578,7 @@ var startPage = template.Must(template.New("start").Parse(`<!doctype html>
 <body style="font-family:system-ui,sans-serif;max-width:40em;margin:3em auto;padding:0 1em;line-height:1.5">
 <h1>Create the GitHub App for ghsr</h1>
 <p>GitHub will ask you to confirm a new <b>private</b> App, <b>{{.Name}}</b>, owned by <b>{{.Owner}}</b>.
-It has no webhook and one permission: {{.Permission}}.</p>
+It has no webhook, and only the permission runners need: {{.Permission}}.</p>
 <p>If GitHub says the name is taken, change it there.</p>
 <form method="post" action="{{.Action}}">
 <input type="hidden" name="manifest" value="{{.Manifest}}">
@@ -498,6 +599,10 @@ func (f *manifestFlow) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if !slices.Contains(f.hosts, strings.ToLower(r.Host)) {
+		http.Error(w, "wrong host: open the address ghsr printed", http.StatusMisdirectedRequest)
+		return
+	}
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -508,6 +613,10 @@ func (f *manifestFlow) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.URL.Path {
 	case "/":
+		if f.done.Load() {
+			done(http.StatusOK, "App already created", "Go back to the terminal: ghsr prints the link to install it.")
+			return
+		}
 		_ = startPage.Execute(w, map[string]any{
 			"Name": f.appName, "Owner": f.owner, "Permission": f.permission,
 			"Action": f.postURL, "Manifest": f.manifest,
@@ -518,17 +627,12 @@ func (f *manifestFlow) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			done(http.StatusBadRequest, "This link isn't from this ghsr init", "Start again from the page ghsr printed in the terminal.")
 			return
 		}
-		select {
-		case f.created <- q.Get("code"):
-		default:
+		if !f.done.CompareAndSwap(false, true) {
+			done(http.StatusConflict, "Already done", "ghsr already has an App from this setup. Go back to the terminal.")
+			return
 		}
-		done(http.StatusOK, "App created", "Go back to the terminal: ghsr prints the link to install it.")
-	case "/installed":
-		select {
-		case f.installed <- struct{}{}:
-		default:
-		}
-		done(http.StatusOK, "App installed", "You can close this tab: ghsr init finishes in the terminal.")
+		f.created <- q.Get("code")
+		done(http.StatusOK, "App created", "Go back to the terminal: ghsr fetches the App's key and prints the link to install it.")
 	default:
 		http.NotFound(w, r)
 	}
@@ -555,7 +659,11 @@ func sshTarget() string {
 	if host == "" {
 		host = "this-host"
 	}
-	if u := os.Getenv("USER"); u != "" {
+	u := os.Getenv("SUDO_USER")
+	if u == "" {
+		u = os.Getenv("USER")
+	}
+	if u != "" {
 		return u + "@" + host
 	}
 	return host

@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"html"
 	"io"
@@ -24,6 +25,7 @@ import (
 	"time"
 
 	"github.com/toilops/github-self-hosted-runners/internal/config"
+	"github.com/toilops/github-self-hosted-runners/internal/secret"
 )
 
 // fakeGitHub answers the API calls ghsr init makes.
@@ -33,8 +35,12 @@ type fakeGitHub struct {
 	ownerLogin  string
 	listed      atomic.Int32
 	installedOn string
-	mu          sync.Mutex
-	paths       []string
+	// installDelay keeps the installation hidden this long after the App
+	// is converted.
+	installDelay time.Duration
+	convertedAt  atomic.Int64
+	mu           sync.Mutex
+	paths        []string
 }
 
 func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -50,6 +56,7 @@ func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "no auth expected", 400)
 			return
 		}
+		f.convertedAt.Store(time.Now().UnixNano())
 		json.NewEncoder(w).Encode(map[string]any{
 			"id": 42, "slug": "ghsr-octo", "name": "ghsr-octo", "html_url": "https://github.com/apps/ghsr-octo",
 			"owner": map[string]any{"id": 9, "login": f.ownerLogin, "type": f.ownerType},
@@ -57,7 +64,7 @@ func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		})
 	case r.Method == "GET" && r.URL.Path == "/app/installations":
 		// Installed only from the second look on.
-		if f.listed.Add(1) == 1 {
+		if f.listed.Add(1) == 1 || time.Since(time.Unix(0, f.convertedAt.Load())) < f.installDelay {
 			fmt.Fprint(w, `[]`)
 			return
 		}
@@ -82,7 +89,7 @@ var (
 
 // browse plays the person in the browser: open the start page, "create"
 // the App (GitHub redirects back with a code), then "install" it.
-func browse(t *testing.T, base string, manifest chan<- map[string]any, badState bool) {
+func browse(t *testing.T, base string, manifest chan<- map[string]any, badState bool, delay time.Duration) {
 	get := func(u string) (int, string) {
 		resp, err := http.Get(u)
 		if err != nil {
@@ -114,12 +121,9 @@ func browse(t *testing.T, base string, manifest chan<- map[string]any, badState 
 	if badState {
 		return
 	}
+	time.Sleep(delay)
 	if code, _ := get(base + "/created?code=the-code&state=" + url.QueryEscape(state)); code != 200 {
 		t.Errorf("created: status %d", code)
-	}
-	// ghsr may already be done (or have given up) and closed the page.
-	if resp, err := http.Get(base + "/installed"); err == nil {
-		resp.Body.Close()
 	}
 }
 
@@ -130,6 +134,10 @@ func newKeyPEM(t *testing.T) string {
 }
 
 func guidedEnv(t *testing.T, gh *fakeGitHub, badState bool) (*app, *bytes.Buffer, chan map[string]any) {
+	return guidedEnvDelay(t, gh, badState, 0)
+}
+
+func guidedEnvDelay(t *testing.T, gh *fakeGitHub, badState bool, delay time.Duration) (*app, *bytes.Buffer, chan map[string]any) {
 	t.Helper()
 	srv := httptest.NewTLSServer(gh)
 	t.Cleanup(srv.Close)
@@ -144,7 +152,7 @@ func guidedEnv(t *testing.T, gh *fakeGitHub, badState bool) (*app, *bytes.Buffer
 		apiURL:    srv.URL,
 		webURL:    "https://github.example",
 		pollEvery: 20 * time.Millisecond,
-		listening: func(base string) { go browse(t, base, manifest, badState) },
+		listening: func(base string) { go browse(t, base, manifest, badState, delay) },
 	}
 	return a, &out, manifest
 }
@@ -166,6 +174,9 @@ func TestGuidedInitRepoWithFile(t *testing.T) {
 	}
 	if hook := m["hook_attributes"].(map[string]any); hook["active"] != false {
 		t.Errorf("webhook should be off: %v", hook)
+	}
+	if _, ok := m["setup_url"]; ok {
+		t.Error("setup_url would stay on the App after init")
 	}
 	c, err := config.Load(cfg)
 	if err != nil {
@@ -267,6 +278,8 @@ func TestGuidedInitUsage(t *testing.T) {
 		{"-c", filepath.Join(dir, "n.yaml"), "--repo", "o/r", "--key-store", "vault"},
 		{"-c", existing, "--repo", "o/r"},
 		{"-c", filepath.Join(dir, "n.yaml"), "--repo", "o/r", "--key-store", "file", "--app-owner", "team"},
+		{"-c", filepath.Join(dir, "n.yaml"), "--org", "bad/org name", "--key-store", "file"},
+		{"-c", filepath.Join(dir, "n.yaml"), "--org", "o", "--key-store", "file", "--timeout", "0s"},
 	} {
 		a := &app{out: io.Discard, errOut: io.Discard, guide: &guideHooks{apiURL: "https://127.0.0.1:1"}}
 		if err := runApp(a, append([]string{"init"}, args...)...); err == nil {
@@ -281,5 +294,183 @@ func TestDefaultAppName(t *testing.T) {
 	}
 	if n := defaultAppName("Octo"); !strings.HasPrefix(n, "ghsr-octo") {
 		t.Errorf("%q", n)
+	}
+}
+
+// M2: each browser step has its own deadline, and a code that arrives just
+// before step 1's still gets exchanged.
+func TestGuidedInitPerStepTimeouts(t *testing.T) {
+	gh := &fakeGitHub{pem: newKeyPEM(t), ownerType: "User", ownerLogin: "octo", installedOn: "octo", installDelay: 250 * time.Millisecond}
+	a, out, _ := guidedEnvDelay(t, gh, false, 280*time.Millisecond)
+	cfg := filepath.Join(t.TempDir(), "config.yaml")
+	start := time.Now()
+	if err := runApp(a, "init", "-c", cfg, "--repo", "octo/app", "--key-store", "file", "--no-browser", "--timeout", "400ms"); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if took := time.Since(start); took < 500*time.Millisecond {
+		t.Errorf("took %v: the test no longer spans two steps", took)
+	}
+}
+
+func TestGuidedInitInstallTimeoutPrintsFinish(t *testing.T) {
+	gh := &fakeGitHub{pem: newKeyPEM(t), ownerType: "User", ownerLogin: "octo", installedOn: "octo", installDelay: time.Hour}
+	a, out, _ := guidedEnv(t, gh, false)
+	cfg := filepath.Join(t.TempDir(), "my config.yaml")
+	err := runApp(a, "init", "-c", cfg, "--repo", "octo/app", "--labels", "a,b", "--count", "3", "--name", "pool", "--key-store", "file", "--no-browser", "--timeout", "300ms")
+	if err == nil {
+		t.Fatalf("want a timeout\n%s", out)
+	}
+	for _, want := range []string{"timed out", "ghsr config init -c '" + cfg + "' --repo octo/app --name pool --labels a,b --count 3 --app-id 42 --installation-id", "--key " + filepath.Join(filepath.Dir(cfg), "ghsr-octo.pem")} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error lacks %q:\n%v", want, err)
+		}
+	}
+}
+
+func TestGuidedInitAppOwnerConflict(t *testing.T) {
+	gh := &fakeGitHub{ownerType: "Organization"}
+	a, _, _ := guidedEnv(t, gh, false)
+	err := runApp(a, "init", "-c", filepath.Join(t.TempDir(), "c.yaml"), "--repo", "octo/app", "--app-owner", "user", "--key-store", "file", "--no-browser")
+	if err == nil || !strings.Contains(err.Error(), "is an organization") {
+		t.Fatalf("err %v", err)
+	}
+}
+
+// The secret store fails: the key goes to a chmod 600 file, not lost.
+func TestGuidedInitStoreFailureFallsBackToFile(t *testing.T) {
+	gh := &fakeGitHub{pem: newKeyPEM(t), ownerType: "User", ownerLogin: "octo", installedOn: "octo"}
+	a, out, _ := guidedEnv(t, gh, false)
+	a.secrets = &secret.Store{Run: func(_ context.Context, _ []byte, _ string, args ...string) ([]byte, error) {
+		if args[0] == "find-generic-password" {
+			return nil, secret.ErrNotFound
+		}
+		return nil, errors.New("keychain is locked")
+	}}
+	cfg := filepath.Join(t.TempDir(), "config.yaml")
+	if err := runApp(a, "init", "-c", cfg, "--repo", "octo/app", "--key-store", "keychain", "--no-browser"); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	key := filepath.Join(filepath.Dir(cfg), "ghsr-octo.pem")
+	if fi, err := os.Stat(key); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("key file %v %v", fi, err)
+	}
+	c, _ := config.Load(cfg)
+	if c.Auth.GitHubApp.PrivateKeyFile != key || !strings.Contains(out.String(), "keychain is locked") {
+		t.Errorf("config %+v\n%s", c.Auth.GitHubApp, out)
+	}
+}
+
+// fakeSystemd stands in for systemctl and systemd-creds, as root.
+func fakeSystemd(t *testing.T) *secret.Store {
+	dir := t.TempDir()
+	return &secret.Store{
+		CredDir:  dir,
+		Geteuid:  func() int { return 0 },
+		Getenv:   func(string) string { return "" },
+		LookPath: func(string) (string, error) { return "/usr/bin/systemd-creds", nil },
+		Run: func(_ context.Context, stdin []byte, name string, args ...string) ([]byte, error) {
+			switch {
+			case name == "systemctl":
+				return []byte("systemd 255 (255.4)\n"), nil
+			case name == "systemd-creds" && args[0] == "encrypt":
+				return nil, os.WriteFile(args[3], append([]byte("enc:"), stdin...), 0o600)
+			case name == "systemd-creds" && args[0] == "decrypt":
+				b, err := os.ReadFile(args[2])
+				return bytes.TrimPrefix(b, []byte("enc:")), err
+			}
+			return nil, fmt.Errorf("unexpected %s %v", name, args)
+		},
+	}
+}
+
+func TestGuidedInitSystemdAsRoot(t *testing.T) {
+	gh := &fakeGitHub{pem: newKeyPEM(t), ownerType: "User", ownerLogin: "octo", installedOn: "octo"}
+	a, out, _ := guidedEnv(t, gh, false)
+	a.secrets = fakeSystemd(t)
+	cfg := filepath.Join(t.TempDir(), "config.yaml")
+	if err := runApp(a, "init", "-c", cfg, "--repo", "octo/app", "--key-store", "systemd-creds", "--no-browser"); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	c, _ := config.Load(cfg)
+	if c.Auth.GitHubApp.PrivateKeySecret != "systemd-creds:ghsr-app-key" {
+		t.Errorf("secret %q", c.Auth.GitHubApp.PrivateKeySecret)
+	}
+	if b, _ := os.ReadFile(filepath.Join(a.secrets.CredDir, "ghsr-app-key")); string(b) != "enc:"+gh.pem {
+		t.Error("credential not encrypted with the App's key")
+	}
+	if !strings.Contains(out.String(), "sudo ghsr service install") || !strings.Contains(out.String(), "can manage runners in repos/octo/app") {
+		t.Errorf("output:\n%s", out)
+	}
+}
+
+// M1: a secret that can't be read (locked keychain, failed decrypt) is
+// treated as taken, never overwritten.
+func TestStoreKeySecretUnreadableIsTaken(t *testing.T) {
+	writes := map[string]string{}
+	s := &secret.Store{Run: func(_ context.Context, stdin []byte, _ string, args ...string) ([]byte, error) {
+		switch args[0] {
+		case "-i":
+			for _, line := range strings.Split(strings.TrimSpace(string(stdin)), "\n") {
+				f := strings.Fields(line)
+				writes[f[5]] = f[len(f)-1]
+			}
+			return nil, nil
+		case "find-generic-password":
+			if args[4] == "ghsr-app-key" {
+				return nil, errors.New("User interaction is not allowed")
+			}
+			if v, ok := writes[args[4]]; ok {
+				return []byte(v), nil
+			}
+			return nil, secret.ErrNotFound
+		}
+		return nil, errors.New("unexpected")
+	}}
+	a := &app{out: io.Discard, errOut: io.Discard, secrets: s}
+	ref, err := a.storeKeySecret(context.Background(), "keychain", "", 42, []byte("key"))
+	if err != nil || ref != "keychain:ghsr-app-key-42" {
+		t.Fatalf("ref %q err %v", ref, err)
+	}
+	if _, ok := writes["ghsr-app-key"]; ok {
+		t.Error("overwrote the unreadable secret")
+	}
+	if _, err := a.storeKeySecret(context.Background(), "keychain", "ghsr-app-key", 43, []byte("key")); err == nil {
+		t.Error("explicit name that can't be read: want an error")
+	}
+}
+
+func TestManifestFlowPages(t *testing.T) {
+	f := &manifestFlow{state: "s", hosts: []string{"127.0.0.1:9"}, created: make(chan string, 1), postURL: "https://github.example/settings/apps/new?state=s", manifest: "{}"}
+	get := func(host, path string) (int, string) {
+		r := httptest.NewRequest("GET", "http://"+host+path, nil)
+		w := httptest.NewRecorder()
+		f.ServeHTTP(w, r)
+		return w.Code, w.Body.String()
+	}
+	if code, _ := get("evil.example:9", "/"); code != http.StatusMisdirectedRequest {
+		t.Errorf("foreign Host: %d", code)
+	}
+	if _, body := get("127.0.0.1:9", "/"); !strings.Contains(body, "Continue to GitHub") {
+		t.Errorf("start page:\n%s", body)
+	}
+	if code, _ := get("127.0.0.1:9", "/created?state=s&code=c1"); code != 200 {
+		t.Errorf("created: %d", code)
+	}
+	if _, body := get("127.0.0.1:9", "/"); strings.Contains(body, "Continue to GitHub") {
+		t.Error("start page still offers to create another App")
+	}
+	if code, _ := get("127.0.0.1:9", "/created?state=s&code=c2"); code != http.StatusConflict {
+		t.Errorf("second code: %d", code)
+	}
+	if c := <-f.created; c != "c1" {
+		t.Errorf("code %q", c)
+	}
+}
+
+func TestSSHTargetUnderSudo(t *testing.T) {
+	t.Setenv("USER", "root")
+	t.Setenv("SUDO_USER", "anthony")
+	if !strings.HasPrefix(sshTarget(), "anthony@") {
+		t.Errorf("%q", sshTarget())
 	}
 }
