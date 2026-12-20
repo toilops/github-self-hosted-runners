@@ -32,5 +32,5 @@ python3 -m venv .venv && .venv/bin/pip install -r docs/requirements.txt
 ```
 
 Pages that show a file from `examples/` include it, so editing the example
-updates the docs. CI builds the site on every pull request; the `docs`
-workflow publishes it to GitHub Pages when a release is tagged.
+updates the docs. CI builds the site on every pull request; the release
+workflow publishes it to GitHub Pages once a release is published.

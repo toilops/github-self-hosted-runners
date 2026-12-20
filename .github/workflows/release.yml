@@ -98,3 +98,17 @@ jobs:
           subject-path: |
             dist/*.tar.gz
             dist/*_SHA256SUMS
+
+  # Publish the documentation site for this release, only once the release
+  # above was approved and published. Pre-releases (v0.2.0-rc.1) leave the
+  # site on the last full release.
+  docs:
+    if: ${{ !contains(github.ref_name, '-') }}
+    needs: release
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    uses: ./.github/workflows/docs.yml
+    with:
+      deploy: true

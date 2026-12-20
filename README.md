@@ -16,8 +16,8 @@ Colima (anything the `docker` CLI talks to). Repository and organization
 runners.
 
 **Documentation: <https://toilops.github.io/github-self-hosted-runners/>**
-(source in [`docs/`](docs/index.md)), with guides, complete
-[examples](docs/examples/index.md) and a
+(source in [`docs/`](https://github.com/toilops/github-self-hosted-runners/tree/main/docs)), with guides, complete
+[examples](https://toilops.github.io/github-self-hosted-runners/examples/) and a
 [CLI reference](https://toilops.github.io/github-self-hosted-runners/reference/cli/)
 generated from the binary.
 
@@ -50,13 +50,13 @@ to disappear, not the key that can register more.
 ## Quick start
 
 You need Docker, a user that can run `docker` (no root needed), and a
-credential that can manage runners ([Credentials](docs/guides/credentials.md)). The
+credential that can manage runners ([Credentials](https://toilops.github.io/github-self-hosted-runners/guides/credentials/)). The
 repository must be private, or the organization runner group must not
-allow public repositories ([why](docs/guides/configuration.md#public-repositories)).
+allow public repositories ([why](https://toilops.github.io/github-self-hosted-runners/guides/configuration/#public-repositories)).
 
 1. **Install ghsr.** Download the archive for your OS and architecture from
    the [releases](https://github.com/toilops/github-self-hosted-runners/releases)
-   (verify it: [RELEASING.md](docs/getting-started/install.md#verify-it)), or with Go:
+   (verify it: [Install → Verify it](https://toilops.github.io/github-self-hosted-runners/getting-started/install/#verify-it)), or with Go:
 
    ```sh
    go install github.com/toilops/github-self-hosted-runners/cmd/ghsr@latest
@@ -108,14 +108,14 @@ allow public repositories ([why](docs/guides/configuration.md#public-repositorie
 
 | | |
 |---|---|
-| [Install](docs/getting-started/install.md) | Download, verify the signature, upgrade. |
-| [Credentials](docs/guides/credentials.md) | GitHub App or token, and keeping the key encrypted (systemd credentials, macOS keychain). |
-| [Configuration](docs/guides/configuration.md) | Pools, labels, limits, public-repository safety. [Every setting](examples/config.yaml). |
-| [Runner image](docs/guides/image.md) | How the image stays current, and baking tools into it. |
-| [Running in the background](docs/guides/service.md) | systemd and launchd services, logs, upgrades. |
-| [Security model](docs/security.md) | What a job can and can't do. |
-| [Troubleshooting](docs/guides/troubleshooting.md) | `ghsr doctor` and common problems. |
-| [Examples](docs/examples/index.md) | One repository, an organization, runner sizes, workflows, Node in the image, a Linux server, a Mac. |
+| [Install](https://toilops.github.io/github-self-hosted-runners/getting-started/install/) | Download, verify the signature, upgrade. |
+| [Credentials](https://toilops.github.io/github-self-hosted-runners/guides/credentials/) | GitHub App or token, and keeping the key encrypted (systemd credentials, macOS keychain). |
+| [Configuration](https://toilops.github.io/github-self-hosted-runners/guides/configuration/) | Pools, labels, limits, public-repository safety. [Every setting](https://toilops.github.io/github-self-hosted-runners/reference/config/). |
+| [Runner image](https://toilops.github.io/github-self-hosted-runners/guides/image/) | How the image stays current, and baking tools into it. |
+| [Running in the background](https://toilops.github.io/github-self-hosted-runners/guides/service/) | systemd and launchd services, logs, upgrades. |
+| [Security model](https://toilops.github.io/github-self-hosted-runners/security/) | What a job can and can't do. |
+| [Troubleshooting](https://toilops.github.io/github-self-hosted-runners/guides/troubleshooting/) | `ghsr doctor` and common problems. |
+| [Examples](https://toilops.github.io/github-self-hosted-runners/examples/) | One repository, an organization, runner sizes, workflows, Node in the image, a Linux server, a Mac. |
 
 ## Development
 
@@ -124,5 +124,5 @@ go test ./...                                   # unit tests
 go test -tags e2e -v ./internal/supervisor/     # real Docker, no root needed
 ```
 
-More in [Development](docs/project/development.md). Releases:
-[RELEASING.md](RELEASING.md). Security issues: [SECURITY.md](SECURITY.md).
+More in [Development](https://toilops.github.io/github-self-hosted-runners/project/development/). Releases:
+[RELEASING.md](https://github.com/toilops/github-self-hosted-runners/blob/main/RELEASING.md). Security issues: [SECURITY.md](https://github.com/toilops/github-self-hosted-runners/blob/main/SECURITY.md).

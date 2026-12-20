@@ -16,13 +16,15 @@ runs-on: [self-hosted, app, arm64]     # only if the host is arm64
 Read `runs-on` from a repository variable, so you can move a workflow to
 ghsr (or back, if the host is down) without a commit:
 
+```yaml title="examples/ci-self-hosted.yml"
 --8<-- "examples/ci-self-hosted.yml"
+```
 
 Set the variable under *Settings → Secrets and variables → Actions →
 Variables*:
 
 ```sh
-gh variable set RUNS_ON --repo you/app --body '["self-hosted","linux","myfood"]'
+gh variable set RUNS_ON --repo you/app --body '["self-hosted","linux","app"]'
 gh variable delete RUNS_ON --repo you/app      # back to ubuntu-latest
 ```
 

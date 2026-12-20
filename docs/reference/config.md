@@ -1,3 +1,7 @@
+---
+edit_url: https://github.com/toilops/github-self-hosted-runners/edit/main/examples/config.yaml
+---
+
 # Config file
 
 `~/.config/ghsr/config.yaml` by default (`$XDG_CONFIG_HOME` is honoured),

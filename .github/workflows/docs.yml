@@ -1,23 +1,33 @@
 name: docs
 
 # Builds the documentation site (docs/, zensical.toml) on every pull request
-# and push to main, failing on broken links or missing includes. Publishes it
-# to GitHub Pages when a release is tagged, so the site describes the latest
-# release; run it by hand (workflow_dispatch) on main to publish a docs fix
-# between releases. The CLI reference is generated from ghsr's commands at
-# build time (tools/gendocs). See project/development in the docs.
+# and push to main, failing on broken links or missing includes. The CLI
+# reference is generated from ghsr's commands at build time (tools/gendocs).
+#
+# Publishing to GitHub Pages happens in two ways only:
+# - release.yml calls this workflow with deploy: true once a release has been
+#   approved and published, so the site describes the latest release;
+# - a manual run (workflow_dispatch) on main or a release tag, for a docs fix
+#   between releases. From main it publishes everything merged since the last
+#   release, and the CLI reference says it describes unreleased code.
+# See RELEASING.md, "Documentation site".
 on:
   push:
     branches: [main]
-    tags: ["v*.*.*"]
   pull_request:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      deploy:
+        description: Publish the site to GitHub Pages after building it.
+        type: boolean
+        default: false
 
 permissions: {}
 
 concurrency:
   group: docs-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
@@ -38,19 +48,31 @@ jobs:
         run: pip install --require-hashes --no-deps -r docs/requirements.txt
       - name: Generate the CLI reference
         env:
-          VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
-        run: go run ./tools/gendocs -out docs/reference/cli -version "$VERSION"
+          IS_TAG: ${{ github.ref_type == 'tag' }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "$IS_TAG" = true ]; then
+            version="$REF_NAME"
+          else
+            version="unreleased ($(git rev-parse --short HEAD) on $REF_NAME)"
+          fi
+          go run ./tools/gendocs -out docs/reference/cli -version "$version"
       - name: Build
         run: zensical build --clean --strict
-      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+      # Only when deploying: the same condition as the deploy job.
+      - if: >-
+          inputs.deploy ||
+          (github.event_name == 'workflow_dispatch' &&
+           (github.ref == 'refs/heads/main' || github.ref_type == 'tag'))
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
           path: site
 
   deploy:
-    # Release tags (not pre-releases like v0.2.0-rc.1), or a manual run.
     if: >-
-      (github.ref_type == 'tag' && !contains(github.ref_name, '-')) ||
-      github.event_name == 'workflow_dispatch'
+      inputs.deploy ||
+      (github.event_name == 'workflow_dispatch' &&
+       (github.ref == 'refs/heads/main' || github.ref_type == 'tag'))
     needs: build
     runs-on: ubuntu-latest
     permissions:

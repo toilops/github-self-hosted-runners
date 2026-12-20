@@ -104,7 +104,7 @@ Get started:
 	root.SetOut(a.out)
 	root.SetErr(a.errOut)
 	root.SetFlagErrorFunc(func(_ *cobra.Command, err error) error { return usageError{err} })
-	root.PersistentFlags().StringVarP(&a.configPath, "config", "c", config.DefaultPath(), "config file ($GHSR_CONFIG)")
+	root.PersistentFlags().StringVarP(&a.configPath, "config", "c", config.DefaultPath(), "config file: $GHSR_CONFIG, else ~/.config/ghsr/config.yaml ($XDG_CONFIG_HOME is honoured), or /etc/ghsr/config.yaml as root")
 	root.PersistentFlags().BoolVarP(&a.verbose, "verbose", "v", false, "debug logging")
 	root.AddCommand(a.upCmd(), a.downCmd(), a.statusCmd(), a.imageCmd(), a.configCmd(), a.serviceCmd(), a.logsCmd(), a.secretCmd(), a.doctorCmd(), a.versionCmd())
 	return root

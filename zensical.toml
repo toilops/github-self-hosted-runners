@@ -48,6 +48,8 @@ nav = [
 
 [project.theme]
 language = "en"
+# Template overrides; see docs-theme/partials/actions.html.
+custom_dir = "docs-theme"
 features = [
   "content.action.edit",
   "content.code.annotate",
