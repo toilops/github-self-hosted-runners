@@ -56,6 +56,8 @@ type app struct {
 	secrets     *secret.Store
 	// host replaces this machine's facts in the service commands' tests.
 	host *host
+	// guide replaces GitHub, the browser and the terminal in ghsr init's tests.
+	guide *guideHooks
 }
 
 // Execute runs ghsr and returns the process exit code.
@@ -87,7 +89,8 @@ every job gets a brand-new container, registered just in time from this
 machine, running as an unprivileged user with no access to your LAN.
 
 Get started:
-  ghsr config init          write a starter config file
+  ghsr init                 create a GitHub App in your browser and write the config
+  ghsr config init          or write a config for a credential you already have
   ghsr config check         check the config, GitHub access and Docker
   ghsr up                   build the image and start serving jobs
   ghsr service install      or run it in the background, at boot
@@ -100,7 +103,7 @@ Get started:
 	root.SetFlagErrorFunc(func(_ *cobra.Command, err error) error { return usageError{err} })
 	root.PersistentFlags().StringVarP(&a.configPath, "config", "c", config.DefaultPath(), "config file ($GHSR_CONFIG)")
 	root.PersistentFlags().BoolVarP(&a.verbose, "verbose", "v", false, "debug logging")
-	root.AddCommand(a.upCmd(), a.downCmd(), a.statusCmd(), a.imageCmd(), a.configCmd(), a.serviceCmd(), a.logsCmd(), a.secretCmd(), a.doctorCmd(), a.versionCmd())
+	root.AddCommand(a.initCmd(), a.upCmd(), a.downCmd(), a.statusCmd(), a.imageCmd(), a.configCmd(), a.serviceCmd(), a.logsCmd(), a.secretCmd(), a.doctorCmd(), a.versionCmd())
 	return root
 }
 

@@ -69,7 +69,11 @@ allow public repositories ([why](#public-repositories)).
    go install github.com/toilops/github-self-hosted-runners/cmd/ghsr@latest
    ```
 
-2. **Write a config.**
+2. **Write a config.** The quickest way is `ghsr init --repo you/app` (or
+   `--org your-org`): it creates a private GitHub App for ghsr in your
+   browser, stores its key encrypted where it can (systemd credentials as
+   root on Linux, the keychain on macOS), installs it and writes the config.
+   Or, with a credential you already have:
 
    ```sh
    # GitHub App (recommended)
@@ -442,6 +446,7 @@ service. It exits non-zero when something would stop jobs from running.
 
 | Command | What it does |
 |---|---|
+| `ghsr init` | Guided setup: create the GitHub App from a manifest in your browser, store its key, install it, write and check the config. |
 | `ghsr config init` | Write a starter config (`--repo` or `--org`, plus a credential). |
 | `ghsr config check` | Validate the config, test the credential against every runner's scope, check public-repository safety and Docker. |
 | `ghsr up` | Build the image if needed, keep every pool's runners waiting for jobs, update the image on schedule. |
