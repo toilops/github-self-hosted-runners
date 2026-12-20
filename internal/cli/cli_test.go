@@ -112,7 +112,8 @@ func TestLock(t *testing.T) {
 }
 
 func TestOwnerStable(t *testing.T) {
-	if owner("/etc/ghsr/config.yaml") != owner("/etc/ghsr/config.yaml") || owner("/a") == owner("/b") {
+	first, again := owner("/etc/ghsr/config.yaml"), owner("/etc/ghsr/config.yaml")
+	if first != again || owner("/a") == owner("/b") {
 		t.Error("owner must be stable per config path and differ between configs")
 	}
 }

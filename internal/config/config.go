@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/toilops/github-self-hosted-runners/internal/secret"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -53,16 +54,47 @@ type Auth struct {
 // AppAuth is a GitHub App with Administration (repo) or Self-hosted runners
 // (org) read and write permission.
 type AppAuth struct {
-	AppID          int64  `yaml:"app_id"`
-	InstallationID int64  `yaml:"installation_id"`
+	AppID          int64 `yaml:"app_id"`
+	InstallationID int64 `yaml:"installation_id"`
+	// PrivateKeyFile is the App's .pem file (chmod 600).
 	PrivateKeyFile string `yaml:"private_key_file"`
+	// PrivateKeySecret is the key in an encrypted store instead:
+	// systemd-creds:<name> (Linux) or keychain:<name> (macOS). See
+	// `ghsr secret import`.
+	PrivateKeySecret string `yaml:"private_key_secret"`
 }
 
-// TokenAuth is a personal access token, read from a file or an environment
-// variable.
+// TokenAuth is a personal access token, read from a file, an environment
+// variable or an encrypted store.
 type TokenAuth struct {
-	File string `yaml:"file"`
-	Env  string `yaml:"env"`
+	File   string `yaml:"file"`
+	Env    string `yaml:"env"`
+	Secret string `yaml:"secret"`
+}
+
+// Secrets lists the encrypted secrets the config uses.
+func (c *Config) Secrets() []secret.Ref {
+	var refs []secret.Ref
+	for _, s := range []string{c.appSecret(), c.tokenSecret()} {
+		if r, err := secret.Parse(s); err == nil {
+			refs = append(refs, r)
+		}
+	}
+	return refs
+}
+
+func (c *Config) appSecret() string {
+	if c.Auth.GitHubApp == nil {
+		return ""
+	}
+	return c.Auth.GitHubApp.PrivateKeySecret
+}
+
+func (c *Config) tokenSecret() string {
+	if c.Auth.Token == nil {
+		return ""
+	}
+	return c.Auth.Token.Secret
 }
 
 // Image controls the runner image ghsr builds locally.
@@ -298,12 +330,26 @@ func (c *Config) Validate() error {
 		if a.GitHubApp.AppID <= 0 {
 			bad("auth.github_app.app_id is required")
 		}
-		if a.GitHubApp.PrivateKeyFile == "" {
-			bad("auth.github_app.private_key_file is required")
+		if (a.GitHubApp.PrivateKeyFile == "") == (a.GitHubApp.PrivateKeySecret == "") {
+			bad("auth.github_app: set private_key_file or private_key_secret")
+		} else if a.GitHubApp.PrivateKeySecret != "" {
+			if _, err := secret.Parse(a.GitHubApp.PrivateKeySecret); err != nil {
+				bad("auth.github_app.private_key_secret: %v", err)
+			}
 		}
 	case a.Token != nil:
-		if (a.Token.File == "") == (a.Token.Env == "") {
-			bad("auth.token: set exactly one of file or env")
+		n := 0
+		for _, v := range []string{a.Token.File, a.Token.Env, a.Token.Secret} {
+			if v != "" {
+				n++
+			}
+		}
+		if n != 1 {
+			bad("auth.token: set exactly one of file, env or secret")
+		} else if a.Token.Secret != "" {
+			if _, err := secret.Parse(a.Token.Secret); err != nil {
+				bad("auth.token.secret: %v", err)
+			}
 		}
 	default:
 		bad("auth: set github_app (recommended) or token")

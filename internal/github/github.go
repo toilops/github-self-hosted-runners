@@ -496,3 +496,55 @@ func CheckPrivateFile(path string) error {
 	}
 	return nil
 }
+
+// App is the GitHub App a key belongs to.
+type App struct {
+	ID      int64  `json:"id"`
+	Slug    string `json:"slug"`
+	Name    string `json:"name"`
+	HTMLURL string `json:"html_url"`
+	Owner   struct {
+		Login string `json:"login"`
+	} `json:"owner"`
+}
+
+// App fetches the App with its JWT: it proves the App ID and key match.
+func (s *AppTokenSource) App(ctx context.Context) (*App, error) {
+	jwt, err := s.JWT()
+	if err != nil {
+		return nil, err
+	}
+	var app App
+	if err := s.client.doWith(ctx, jwt, http.MethodGet, "/app", nil, &app); err != nil {
+		return nil, err
+	}
+	return &app, nil
+}
+
+// ErrNoDate means GitHub answered without a Date header (a proxy, perhaps).
+var ErrNoDate = errors.New("no Date header in the response")
+
+// ClockSkew returns how far this machine's clock is from GitHub's (local
+// minus GitHub), from the Date header of an unauthenticated request. App
+// JWTs are rejected when it is off by more than about a minute.
+func (c *Client) ClockSkew(ctx context.Context) (time.Duration, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL+"/", nil)
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("User-Agent", "ghsr")
+	before := time.Now()
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	resp.Body.Close()
+	after := time.Now()
+	date, err := http.ParseTime(resp.Header.Get("Date"))
+	if err != nil {
+		return 0, ErrNoDate
+	}
+	// The header has one-second resolution; compare with the midpoint.
+	local := before.Add(after.Sub(before) / 2)
+	return local.Sub(date.Add(500 * time.Millisecond)).Round(time.Second), nil
+}

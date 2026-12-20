@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"strconv"
+	"strings"
 	"syscall"
 	"text/tabwriter"
 	"time"
@@ -24,6 +25,8 @@ import (
 	"github.com/toilops/github-self-hosted-runners/internal/firewall"
 	"github.com/toilops/github-self-hosted-runners/internal/github"
 	"github.com/toilops/github-self-hosted-runners/internal/image"
+	"github.com/toilops/github-self-hosted-runners/internal/logfile"
+	"github.com/toilops/github-self-hosted-runners/internal/secret"
 	"github.com/toilops/github-self-hosted-runners/internal/supervisor"
 )
 
@@ -50,6 +53,9 @@ type app struct {
 	configPath  string
 	verbose     bool
 	docker      *docker.CLI
+	secrets     *secret.Store
+	// host replaces this machine's facts in the service commands' tests.
+	host *host
 }
 
 // Execute runs ghsr and returns the process exit code.
@@ -83,7 +89,9 @@ machine, running as an unprivileged user with no access to your LAN.
 Get started:
   ghsr config init          write a starter config file
   ghsr config check         check the config, GitHub access and Docker
-  ghsr up                   build the image and start serving jobs`,
+  ghsr up                   build the image and start serving jobs
+  ghsr service install      or run it in the background, at boot
+  ghsr doctor               find out why something isn't working`,
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
@@ -92,7 +100,7 @@ Get started:
 	root.SetFlagErrorFunc(func(_ *cobra.Command, err error) error { return usageError{err} })
 	root.PersistentFlags().StringVarP(&a.configPath, "config", "c", config.DefaultPath(), "config file ($GHSR_CONFIG)")
 	root.PersistentFlags().BoolVarP(&a.verbose, "verbose", "v", false, "debug logging")
-	root.AddCommand(a.upCmd(), a.downCmd(), a.statusCmd(), a.imageCmd(), a.configCmd(), a.versionCmd())
+	root.AddCommand(a.upCmd(), a.downCmd(), a.statusCmd(), a.imageCmd(), a.configCmd(), a.serviceCmd(), a.logsCmd(), a.secretCmd(), a.doctorCmd(), a.versionCmd())
 	return root
 }
 
@@ -122,11 +130,7 @@ func (a *app) loadConfig() (*config.Config, error) {
 func (a *app) clients(c *config.Config) (func(config.Runner) *github.Client, error) {
 	if c.Auth.GitHubApp != nil {
 		app := c.Auth.GitHubApp
-		keyPath := c.Path(app.PrivateKeyFile)
-		if err := github.CheckPrivateFile(keyPath); err != nil {
-			return nil, err
-		}
-		key, err := os.ReadFile(keyPath)
+		key, _, err := a.appKey(c)
 		if err != nil {
 			return nil, err
 		}
@@ -153,20 +157,13 @@ func (a *app) clients(c *config.Config) (func(config.Runner) *github.Client, err
 			return cl
 		}, nil
 	}
-	var tok github.StaticToken
+	tok, _, err := a.token(c)
+	if err != nil {
+		return nil, err
+	}
 	if env := c.Auth.Token.Env; env != "" {
-		tok = github.StaticToken(os.Getenv(env))
-		if tok == "" {
-			return nil, fmt.Errorf("auth.token.env: $%s is empty", env)
-		}
 		// Keep the token out of every child process (docker and its plugins).
 		os.Unsetenv(env)
-	} else {
-		t, err := github.ReadTokenFile(c.Path(c.Auth.Token.File))
-		if err != nil {
-			return nil, err
-		}
-		tok = t
 	}
 	cl := github.NewClient(c.APIURL, tok)
 	return func(config.Runner) *github.Client { return cl }, nil
@@ -221,9 +218,10 @@ func owner(configPath string) string {
 	return hex.EncodeToString(sum[:])[:12]
 }
 
-// lock takes an exclusive, non-blocking lock for this installation so two
-// `ghsr up` (or `up` and `down`) can't fight over the same containers.
-func lock(own string) (release func(), err error) {
+// lockPath is the lock file for this installation: in /run/ghsr for root,
+// else in the user's state directory (a service running as that user uses
+// the same one, through its HOME).
+func lockPath(own string) (string, error) {
 	dir := os.Getenv("XDG_STATE_HOME")
 	switch {
 	case os.Geteuid() == 0:
@@ -233,14 +231,23 @@ func lock(own string) (release func(), err error) {
 	default:
 		home, err := os.UserHomeDir()
 		if err != nil {
-			return nil, err
+			return "", err
 		}
 		dir = filepath.Join(home, ".local", "state", "ghsr")
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	return filepath.Join(dir, own+".lock"), nil
+}
+
+// lock takes an exclusive, non-blocking lock for this installation so two
+// `ghsr up` (or `up` and `down`) can't fight over the same containers.
+func lock(own string) (release func(), err error) {
+	path, err := lockPath(own)
+	if err != nil {
 		return nil, err
 	}
-	path := filepath.Join(dir, own+".lock")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, err
+	}
 	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {
 		return nil, err
@@ -248,15 +255,38 @@ func lock(own string) (release func(), err error) {
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		pid, _ := os.ReadFile(path)
 		f.Close()
-		return nil, fmt.Errorf("ghsr up is already running for this config (pid %s); stop it first (Ctrl-C, or systemctl stop ghsr)", string(pid))
+		return nil, fmt.Errorf("ghsr up is already running for this config (pid %s); stop it first (Ctrl-C, or ghsr service stop)", string(pid))
 	}
 	_ = f.Truncate(0)
 	_, _ = f.WriteAt([]byte(strconv.Itoa(os.Getpid())), 0)
 	return func() { f.Close() }, nil
 }
 
+// lockHolder reports the pid holding this installation's lock, without
+// taking it (which could make a starting `ghsr up` fail): the pid file
+// names a live process.
+func lockHolder(own string) (int, bool) {
+	path, err := lockPath(own)
+	if err != nil {
+		return 0, false
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return 0, false
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil || pid <= 0 || pid == os.Getpid() {
+		return 0, false
+	}
+	if err := syscall.Kill(pid, 0); err == nil || errors.Is(err, syscall.EPERM) {
+		return pid, true
+	}
+	return 0, false
+}
+
 func (a *app) upCmd() *cobra.Command {
-	return &cobra.Command{
+	var logFile string
+	cmd := &cobra.Command{
 		Use:   "up",
 		Short: "Build the image if needed and serve jobs until stopped",
 		Long: `Keeps each configured runner pool registered and waiting for jobs. Every
@@ -265,6 +295,14 @@ cancels running jobs gracefully and removes their registrations.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
+			if logFile != "" {
+				w, err := logfile.Open(logFile, logfile.DefaultMaxBytes, logfile.DefaultKeep)
+				if err != nil {
+					return err
+				}
+				a.out, a.errOut = w, w
+				cmd.SetErr(w)
+			}
 			c, err := a.loadConfig()
 			if err != nil {
 				return err
@@ -310,6 +348,8 @@ cancels running jobs gracefully and removes their registrations.`,
 			return s.Run(ctx)
 		},
 	}
+	cmd.Flags().StringVar(&logFile, "log-file", "", "write logs and job output to this file, rotated at 10 MB (keeps 3); the macOS service uses it")
+	return cmd
 }
 
 func (a *app) downCmd() *cobra.Command {

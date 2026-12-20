@@ -282,3 +282,33 @@ func TestCheckPrivateFile(t *testing.T) {
 		t.Fatalf("%q %v", tok, err)
 	}
 }
+
+func TestAppAndClockSkew(t *testing.T) {
+	_, keyPEM := newKey(t)
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/":
+			w.Header().Set("Date", time.Now().Add(-90*time.Second).UTC().Format(http.TimeFormat))
+		case r.URL.Path == "/app" && strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ey"):
+			json.NewEncoder(w).Encode(map[string]any{"id": 42, "slug": "my-ghsr", "owner": map[string]any{"login": "octo"}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	src, _ := NewAppTokenSource(srv.URL, 42, 7, keyPEM)
+	src.client.HTTP = srv.Client()
+	app, err := src.App(context.Background())
+	if err != nil || app.Slug != "my-ghsr" || app.Owner.Login != "octo" {
+		t.Fatalf("App = %+v, %v", app, err)
+	}
+	c := NewClient(srv.URL, nil)
+	c.HTTP = srv.Client()
+	skew, err := c.ClockSkew(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if skew < 88*time.Second || skew > 92*time.Second {
+		t.Errorf("skew %s, want about 90s", skew)
+	}
+}

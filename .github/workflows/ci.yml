@@ -29,6 +29,15 @@ jobs:
       - run: go vet ./...
       - run: go vet -tags e2e ./...
       - run: go test -race ./...
+      # Root-only tests: a real systemd-creds encrypt/decrypt, and secret
+      # import keeping the config's owner when run under sudo.
+      - if: runner.os == 'Linux'
+        run: sudo env "PATH=$PATH" "GOCACHE=$(go env GOCACHE)" "GOMODCACHE=$(go env GOMODCACHE)" go test -run 'TestRealSystemdCreds|TestRewriteKeepsOwner' -v ./internal/secret/ ./internal/cli/
+      # A real keychain write/read/replace/delete (shown, so a skip is visible).
+      - if: runner.os == 'macOS'
+        run: go test -run TestRealKeychain -v ./internal/secret/
+      - if: runner.os == 'Linux'
+        run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
       - run: go build ./cmd/ghsr
 
   # Real Docker, real job containers, real per-job firewall: builds the
@@ -70,6 +79,12 @@ jobs:
           # The firewall helper runs iptables-restore from this image.
           docker run --rm --user 0 --cap-drop ALL --cap-add NET_ADMIN --cap-add NET_RAW --entrypoint iptables localhost/ghsr-runner:current -S
           docker run --rm --user 0 --cap-drop ALL --cap-add NET_ADMIN --cap-add NET_RAW --entrypoint ip6tables localhost/ghsr-runner:current -S
+          # doctor loads the firewall into a test namespace the way ghsr up
+          # does, then cleans up. (The credential check fails here: no token.)
+          ./ghsr doctor | tee doctor.txt || true
+          grep -q '✓ firewall' doctor.txt
+          ! docker network ls --format '{{.Name}}' | grep -q ghsr-Doctor
+          ! docker ps -a --format '{{.Names}}' | grep -q ghsr-Doctor
 
   goreleaser-snapshot:
     name: "release config"
