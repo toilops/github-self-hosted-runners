@@ -62,7 +62,11 @@ allow public repositories ([why](https://toilops.github.io/github-self-hosted-ru
    go install github.com/toilops/github-self-hosted-runners/cmd/ghsr@latest
    ```
 
-2. **Write a config.**
+2. **Write a config.** The quickest way is `ghsr init --repo you/app` (or
+   `--org your-org`): it creates a private GitHub App for ghsr in your
+   browser, stores its key encrypted where it can (systemd credentials as
+   root on Linux, the keychain on macOS), installs it and writes the config.
+   Or, with a credential you already have:
 
    ```sh
    # GitHub App (recommended)

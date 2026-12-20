@@ -14,7 +14,11 @@ why a GitHub App is the better choice: ghsr asks GitHub for installation
 tokens limited to one repository and to the runner permissions, each valid
 for an hour.
 
-**GitHub App (recommended).**
+**GitHub App (recommended).** `ghsr init --repo you/app` (or `--org
+your-org`) does the steps below for you from a GitHub App manifest: you
+confirm the App and the installation in your browser, and ghsr stores the
+key and writes the config. On a server over SSH it prints the `ssh -L`
+command that lets your laptop's browser reach it. By hand:
 
 1. *Settings → Developer settings → GitHub Apps → New GitHub App*
    (organization settings for an org-owned App). Untick *Webhook → Active*.

@@ -27,9 +27,14 @@ type initOpts struct {
 	tokenFile      string
 	tokenEnv       string
 	force          bool
+	// apiURL is written when it isn't api.github.com (ghsr init's tests).
+	apiURL string
 }
 
 var starter = template.Must(template.New("config").Funcs(template.FuncMap{"q": yamlQuote}).Parse(`# ghsr configuration. Every setting: https://toilops.github.io/github-self-hosted-runners/reference/config/
+{{- if .APIURL }}
+api_url: {{ q .APIURL }}
+{{- end }}
 auth:
 {{- if .AppID }}
   # GitHub App (recommended): short-lived tokens, scoped to where it is installed.
@@ -167,6 +172,15 @@ func (a *app) configCmd() *cobra.Command {
 }
 
 func (a *app) configInit(o initOpts) error {
+	if err := a.writeStarter(o); err != nil {
+		return err
+	}
+	fmt.Fprintf(a.out, "wrote %s\nnext: ghsr config check, then ghsr up\n", a.configPath)
+	return nil
+}
+
+// writeStarter validates o and writes the starter config.
+func (a *app) writeStarter(o initOpts) error {
 	if (o.repo == "") == (o.org == "") {
 		return usageError{errors.New("pass --repo owner/name or --org name")}
 	}
@@ -217,7 +231,7 @@ func (a *app) configInit(o initOpts) error {
 	if err := starter.Execute(&buf, map[string]any{
 		"Repo": o.repo, "Org": o.org, "Name": o.name, "Labels": strings.Join(labels, ", "), "Count": o.count,
 		"AppID": o.appID, "InstallationID": o.installationID, "KeyFile": o.keyFile, "KeySecret": o.keySecret,
-		"TokenFile": o.tokenFile, "TokenEnv": o.tokenEnv,
+		"TokenFile": o.tokenFile, "TokenEnv": o.tokenEnv, "APIURL": o.apiURL,
 	}); err != nil {
 		return err
 	}
@@ -230,11 +244,7 @@ func (a *app) configInit(o initOpts) error {
 	if err := os.MkdirAll(filepath.Dir(a.configPath), 0o700); err != nil {
 		return err
 	}
-	if err := os.WriteFile(a.configPath, []byte(buf.String()), 0o600); err != nil {
-		return err
-	}
-	fmt.Fprintf(a.out, "wrote %s\nnext: ghsr config check, then ghsr up\n", a.configPath)
-	return nil
+	return os.WriteFile(a.configPath, []byte(buf.String()), 0o600)
 }
 
 // verifyRunner checks the credential can manage runners where r serves and
