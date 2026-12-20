@@ -1,2 +1,7 @@
 /ghsr
 /dist/
+
+# Documentation site: built output and the generated CLI reference.
+/site/
+/docs/reference/cli/
+/.venv/

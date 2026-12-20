@@ -68,6 +68,44 @@ Required alongside it:
 Also recommended: **Immutable releases** (Settings → General → Releases), so
 published assets can't be replaced.
 
+## Documentation site
+
+`.github/workflows/docs.yml` builds the site in `docs/` with
+[Zensical](https://zensical.org) on every pull request and push to `main`,
+failing on broken links. It is published to GitHub Pages at
+<https://toilops.github.io/github-self-hosted-runners/> in two ways:
+
+- **With each release.** `release.yml` calls `docs.yml` as its last job,
+  after the release was approved and published, so the site never
+  describes a version you can't download. Pre-release tags leave the site
+  as it is. The CLI reference is generated from the tagged code.
+- **By hand**, for a docs fix between releases: *Actions → docs → Run
+  workflow* on `main` (or on a release tag, to republish it). A run on
+  `main` publishes **everything merged since the last release**, including
+  docs for commands and flags no release has yet; the CLI reference then
+  says "unreleased" with the commit. Runs on other branches build but don't
+  publish.
+
+One-time setup:
+
+1. *Settings → Pages → Build and deployment → Source:* **GitHub Actions**.
+2. *Settings → Environments → `github-pages` → Deployment branches and
+   tags:* keep `main` and add a **tag** rule `v*`. Without it, the deploy
+   from a release is refused by the environment's protection rules.
+
+**Before the next release, the site must be live.** ghsr itself links to
+it: the starter config from `ghsr config init` and the `Documentation=`
+line of the service units it installs. GitHub Pages needs the repository
+to be **public** on a free organization plan (private repositories need
+GitHub Team or Enterprise, and the site is still public unless the
+organization is on Enterprise Cloud). So make the repository public and do
+the setup above first, or those links are dead in what you ship.
+
+The service unit's link changed from a README anchor to the site, so after
+upgrading, the next `ghsr service install` sees a changed unit and restarts
+the service (refusing while jobs run, unless `--force`). Mention it in the
+release notes.
+
 ## Updating the tools
 
 The release job holds a write token and the OIDC token that signs, so it

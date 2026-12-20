@@ -1,0 +1,66 @@
+# Troubleshooting
+
+## Start with `ghsr doctor`
+
+```sh
+ghsr doctor
+```
+
+It checks everything ghsr depends on and says how to fix what isn't right:
+the config, the credential (and, for a GitHub App, that the App ID matches
+the key and this machine's clock is close to GitHub's, which App tokens
+need), each pool's permission and public-repository safety, how many of
+its runners GitHub sees online, Docker, whether the runner image is built
+and current, that the egress firewall loads (the same check `ghsr up` makes
+before it starts), and whether `ghsr up` is running in a terminal or as a
+service. It exits non-zero when something would stop jobs from running.
+
+
+Run it as the account that runs ghsr (with `sudo` if the service runs as
+root or the key is in systemd credentials).
+
+## Common problems
+
+**Jobs stay queued.** The workflow's `runs-on` must match labels a pool
+has. Every ghsr runner has `self-hosted`, `linux` and its architecture
+(`x64` or `arm64`), plus the labels in your config. Check that the runners
+show as online under *Settings → Actions → Runners* (`ghsr doctor` counts
+them too).
+
+**ghsr refuses to start a pool: public repository.** The repository is
+public, or the organization runner group allows public repositories. See
+[Public repositories](configuration.md#public-repositories).
+
+**The firewall can't be enforced.** ghsr checks the per-job rules load
+before it registers a runner and refuses to start if they don't. `ghsr
+doctor` shows the error. On your own laptop, for your own private
+repositories, you can set `network.firewall: false`.
+
+**DNS fails inside jobs.** If this host resolves names through a LAN
+resolver (a router, Pi-hole), add it to `network.allow_dns`; the firewall
+otherwise only lets jobs reach Docker's resolver.
+
+**App tokens are refused.** GitHub App tokens need this machine's clock to
+be close to GitHub's. `ghsr doctor` reports the skew; turn on time sync.
+
+**The service can't read the token.** A service doesn't get your shell's
+environment, so `auth.token.env` doesn't work there. Use `auth.token.file`,
+a GitHub App, or [an encrypted secret](credentials.md#keeping-the-key-encrypted).
+
+**`config check` or `doctor` can't read the key.** A key in systemd
+credentials only decrypts as root: run them with `sudo`, or let the service
+do it.
+
+**`ghsr secret import` says systemd-creds is missing.** It needs systemd
+250 or newer (Ubuntu 24.04, Debian 12, RHEL 9). On Ubuntu 22.04 keep a
+`chmod 600` key file.
+
+**Leftover containers after a crash.** `ghsr up` clears them when it
+starts; `ghsr down` does it now.
+
+## Logs
+
+```sh
+ghsr logs -f            # the service's output, job logs included
+ghsr up -v              # or run in the foreground with debug logging
+```

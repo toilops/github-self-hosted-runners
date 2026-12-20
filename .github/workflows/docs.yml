@@ -1,0 +1,90 @@
+name: docs
+
+# Builds the documentation site (docs/, zensical.toml) on every pull request
+# and push to main, failing on broken links or missing includes. The CLI
+# reference is generated from ghsr's commands at build time (tools/gendocs).
+#
+# Publishing to GitHub Pages happens in two ways only:
+# - release.yml calls this workflow with deploy: true once a release has been
+#   approved and published, so the site describes the latest release;
+# - a manual run (workflow_dispatch) on main or a release tag, for a docs fix
+#   between releases. From main it publishes everything merged since the last
+#   release, and the CLI reference says it describes unreleased code.
+# See RELEASING.md, "Documentation site".
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      deploy:
+        description: Publish the site to GitHub Pages after building it.
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: docs-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Install Zensical
+        run: pip install --require-hashes --no-deps -r docs/requirements.txt
+      - name: Generate the CLI reference
+        env:
+          IS_TAG: ${{ github.ref_type == 'tag' }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "$IS_TAG" = true ]; then
+            version="$REF_NAME"
+          else
+            version="unreleased ($(git rev-parse --short HEAD) on $REF_NAME)"
+          fi
+          go run ./tools/gendocs -out docs/reference/cli -version "$version"
+      - name: Build
+        run: zensical build --clean --strict
+      # Only when deploying: the same condition as the deploy job.
+      - if: >-
+          inputs.deploy ||
+          (github.event_name == 'workflow_dispatch' &&
+           (github.ref == 'refs/heads/main' || github.ref_type == 'tag'))
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: site
+
+  deploy:
+    if: >-
+      inputs.deploy ||
+      (github.event_name == 'workflow_dispatch' &&
+       (github.ref == 'refs/heads/main' || github.ref_type == 'tag'))
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write      # deploy to GitHub Pages
+      id-token: write   # verify the deployment came from this workflow
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    steps:
+      - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
