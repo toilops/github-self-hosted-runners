@@ -1,0 +1,24 @@
+{#-
+  Zensical's partials/actions.html (zensical-ui), changed so a page can say
+  where it is really edited with `edit_url:` in its front matter. Generated
+  pages (docs/reference/cli/) and pages that only include another file
+  (project/releasing.md) would otherwise link to a file that doesn't exist
+  or isn't where the content lives. Check against the upstream partial when
+  Zensical is upgraded.
+-#}
+{% if "content.action.copy" in features and page.markdown_url %}
+  <button type="button" title="{{ lang.t('action.copy') }}" aria-label="{{ lang.t('action.copy') }}" class="md-content__button md-icon" data-md-copy-url="{{ page.markdown_url | url }}">
+    {% set icon = config.theme.icon.copy or "material/content-copy" %}
+    {% include ".icons/" ~ icon ~ ".svg" %}
+  </button>
+{% endif %}
+{% set edit_url = (page.meta and page.meta.edit_url) or page.edit_url %}
+{% if edit_url and "content.action.edit" in features %}
+  <a href="{{ edit_url }}" title="{{ lang.t('action.edit') }}" class="md-content__button md-icon" rel="edit">
+    {% set icon = config.theme.icon.edit or "material/file-edit-outline" %}
+    <span aria-hidden="true">
+      {% include ".icons/" ~ icon ~ ".svg" %}
+    </span>
+    <span class="md-visually-hidden">{{ lang.t('action.edit') }}</span>
+  </a>
+{% endif %}

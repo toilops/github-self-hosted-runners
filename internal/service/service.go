@@ -37,8 +37,9 @@ var SystemUnitDir = "/etc/systemd/system"
 // DefaultName is the service name when only one config is installed.
 const DefaultName = "ghsr"
 
-// Docs is linked from the unit files.
-const Docs = "https://github.com/toilops/github-self-hosted-runners#running-in-the-background"
+// Docs is linked from the unit files. Changing it changes the unit, so the
+// next `ghsr service install` restarts the service.
+const Docs = "https://toilops.github.io/github-self-hosted-runners/guides/service/"
 
 // StopTimeoutSeconds is how long the service manager waits for `ghsr up` to cancel
 // running jobs and remove their registrations before killing it. docker

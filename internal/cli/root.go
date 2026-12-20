@@ -77,6 +77,12 @@ func Execute(ctx context.Context) int {
 	return ExitError
 }
 
+// Command returns ghsr's command tree without running it, for generating
+// the CLI reference (tools/gendocs).
+func Command() *cobra.Command {
+	return (&app{out: io.Discard, errOut: io.Discard}).root()
+}
+
 func (a *app) root() *cobra.Command {
 	if a.docker == nil {
 		a.docker = docker.New()
@@ -101,7 +107,7 @@ Get started:
 	root.SetOut(a.out)
 	root.SetErr(a.errOut)
 	root.SetFlagErrorFunc(func(_ *cobra.Command, err error) error { return usageError{err} })
-	root.PersistentFlags().StringVarP(&a.configPath, "config", "c", config.DefaultPath(), "config file ($GHSR_CONFIG)")
+	root.PersistentFlags().StringVarP(&a.configPath, "config", "c", config.DefaultPath(), "config file: $GHSR_CONFIG, else ~/.config/ghsr/config.yaml ($XDG_CONFIG_HOME is honoured), or /etc/ghsr/config.yaml as root")
 	root.PersistentFlags().BoolVarP(&a.verbose, "verbose", "v", false, "debug logging")
 	root.AddCommand(a.initCmd(), a.upCmd(), a.downCmd(), a.statusCmd(), a.imageCmd(), a.configCmd(), a.serviceCmd(), a.logsCmd(), a.secretCmd(), a.doctorCmd(), a.versionCmd())
 	return root
