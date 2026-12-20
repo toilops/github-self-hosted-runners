@@ -68,6 +68,28 @@ Required alongside it:
 Also recommended: **Immutable releases** (Settings → General → Releases), so
 published assets can't be replaced.
 
+## Documentation site
+
+`.github/workflows/docs.yml` builds the site in `docs/` with
+[Zensical](https://zensical.org) on every pull request, and publishes it to
+GitHub Pages at <https://toilops.github.io/github-self-hosted-runners/> when
+a release tag is pushed (not pre-release tags), so the site describes the
+latest release. To publish a docs fix between releases, run the workflow by
+hand on `main` (*Actions → docs → Run workflow*). The CLI reference is
+generated from the tagged code, so it always matches the binaries.
+
+One-time setup:
+
+1. *Settings → Pages → Build and deployment → Source:* **GitHub Actions**.
+2. *Settings → Environments → `github-pages` → Deployment branches and
+   tags:* keep `main` and add a **tag** rule `v*`. Without it, the deploy
+   on a release tag is refused by the environment's protection rules.
+
+GitHub Pages needs the repository to be **public** on GitHub Free
+organizations (private repositories need GitHub Team or Enterprise, and the
+site is still public unless the organization is on Enterprise Cloud). Until
+then the build still runs on every pull request; only the deploy fails.
+
 ## Updating the tools
 
 The release job holds a write token and the OIDC token that signs, so it

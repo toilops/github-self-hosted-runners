@@ -1,0 +1,68 @@
+name: docs
+
+# Builds the documentation site (docs/, zensical.toml) on every pull request
+# and push to main, failing on broken links or missing includes. Publishes it
+# to GitHub Pages when a release is tagged, so the site describes the latest
+# release; run it by hand (workflow_dispatch) on main to publish a docs fix
+# between releases. The CLI reference is generated from ghsr's commands at
+# build time (tools/gendocs). See project/development in the docs.
+on:
+  push:
+    branches: [main]
+    tags: ["v*.*.*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: docs-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Install Zensical
+        run: pip install --require-hashes --no-deps -r docs/requirements.txt
+      - name: Generate the CLI reference
+        env:
+          VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: go run ./tools/gendocs -out docs/reference/cli -version "$VERSION"
+      - name: Build
+        run: zensical build --clean --strict
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: site
+
+  deploy:
+    # Release tags (not pre-releases like v0.2.0-rc.1), or a manual run.
+    if: >-
+      (github.ref_type == 'tag' && !contains(github.ref_name, '-')) ||
+      github.event_name == 'workflow_dispatch'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write      # deploy to GitHub Pages
+      id-token: write   # verify the deployment came from this workflow
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    steps:
+      - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

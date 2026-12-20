@@ -1,0 +1,101 @@
+# Documentation site, built with Zensical (https://zensical.org) and
+# published to GitHub Pages by .github/workflows/docs.yml.
+# docs/reference/cli/ is generated: go run ./tools/gendocs -out docs/reference/cli
+[project]
+site_name = "ghsr"
+site_description = "Hardened, ephemeral GitHub Actions self-hosted runners in Docker, one job per container."
+site_url = "https://toilops.github.io/github-self-hosted-runners/"
+repo_url = "https://github.com/toilops/github-self-hosted-runners"
+repo_name = "toilops/github-self-hosted-runners"
+edit_uri = "edit/main/docs/"
+copyright = "ghsr is open source under the LICENSE in its repository."
+exclude_docs = """
+requirements.*
+"""
+nav = [
+  { "Home" = "index.md" },
+  { "Get started" = [
+    "getting-started/install.md",
+    "getting-started/quick-start.md",
+  ] },
+  { "Guides" = [
+    "guides/credentials.md",
+    "guides/configuration.md",
+    "guides/image.md",
+    "guides/service.md",
+    "guides/troubleshooting.md",
+    "security.md",
+  ] },
+  { "Examples" = [
+    "examples/index.md",
+    "examples/repository.md",
+    "examples/organization.md",
+    "examples/runner-sizes.md",
+    "examples/workflows.md",
+    "examples/node-image.md",
+    "examples/linux-server.md",
+    "examples/macos.md",
+  ] },
+  { "Reference" = [
+    "reference/cli/index.md",
+    "reference/config.md",
+  ] },
+  { "Project" = [
+    "project/releasing.md",
+    "project/development.md",
+  ] },
+]
+
+[project.theme]
+language = "en"
+features = [
+  "content.action.edit",
+  "content.code.annotate",
+  "content.code.copy",
+  "content.tabs.link",
+  "navigation.footer",
+  "navigation.indexes",
+  "navigation.instant",
+  "navigation.path",
+  "navigation.sections",
+  "navigation.tabs",
+  "navigation.top",
+  "navigation.tracking",
+  "search.highlight",
+]
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme)"
+toggle.icon = "lucide/sun-moon"
+toggle.name = "Switch to light mode"
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme: light)"
+scheme = "default"
+toggle.icon = "lucide/sun"
+toggle.name = "Switch to dark mode"
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme: dark)"
+scheme = "slate"
+toggle.icon = "lucide/moon"
+toggle.name = "Switch to system preference"
+
+[project.markdown_extensions]
+admonition = {}
+attr_list = {}
+def_list = {}
+md_in_html = {}
+tables = {}
+toc.permalink = true
+pymdownx.details = {}
+pymdownx.highlight.anchor_linenums = true
+pymdownx.highlight.line_spans = "__span"
+pymdownx.highlight.pygments_lang_class = true
+pymdownx.inlinehilite = {}
+pymdownx.keys = {}
+pymdownx.superfences = {}
+pymdownx.tabbed.alternate_style = true
+# Pages include files from examples/ and RELEASING.md, so they stay in step.
+pymdownx.snippets.base_path = ["."]
+pymdownx.snippets.check_paths = true

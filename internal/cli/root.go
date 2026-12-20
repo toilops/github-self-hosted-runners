@@ -75,6 +75,12 @@ func Execute(ctx context.Context) int {
 	return ExitError
 }
 
+// Command returns ghsr's command tree without running it, for generating
+// the CLI reference (tools/gendocs).
+func Command() *cobra.Command {
+	return (&app{out: io.Discard, errOut: io.Discard}).root()
+}
+
 func (a *app) root() *cobra.Command {
 	if a.docker == nil {
 		a.docker = docker.New()

@@ -29,7 +29,7 @@ type initOpts struct {
 	force          bool
 }
 
-var starter = template.Must(template.New("config").Funcs(template.FuncMap{"q": yamlQuote}).Parse(`# ghsr configuration. Reference: https://github.com/toilops/github-self-hosted-runners#configuration
+var starter = template.Must(template.New("config").Funcs(template.FuncMap{"q": yamlQuote}).Parse(`# ghsr configuration. Every setting: https://toilops.github.io/github-self-hosted-runners/reference/config/
 auth:
 {{- if .AppID }}
   # GitHub App (recommended): short-lived tokens, scoped to where it is installed.
@@ -43,7 +43,7 @@ auth:
 {{- end }}
 {{- else }}
   # Fine-grained personal access token. A GitHub App is better for
-  # long-running hosts: see the README, "Credentials".
+  # long-running hosts: https://toilops.github.io/github-self-hosted-runners/guides/credentials/
   token:
 {{- if .TokenEnv }}
     env: {{ q .TokenEnv }}
