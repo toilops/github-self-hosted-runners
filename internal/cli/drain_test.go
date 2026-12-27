@@ -61,9 +61,9 @@ func newDrainEnv(t *testing.T) (*testEnv, *fakeUp) {
 		t.Fatal(err)
 	}
 	e.rec.active, e.rec.calls = true, nil
-	f := &fakeUp{path: drainPath(homeStateDir(filepath.Join(e.dir, "home-a")), owner(e.cfg))}
+	f := &fakeUp{path: drainPath(userStateDir(filepath.Join(e.dir, "home-a")), owner(e.cfg))}
 	f.state(t, "99 ready\n")
-	e.host.kill, e.host.drainPoll = f.kill, time.Millisecond
+	e.host.kill, e.host.drainPoll, e.host.drainReport = f.kill, time.Millisecond, time.Hour
 	return e, f
 }
 
@@ -170,9 +170,66 @@ func TestServiceDrainPath(t *testing.T) {
 	e := newTestEnv(t)
 	for user, dir := range map[string]string{"root": rootStateDir, "ghsr": filepath.Join(e.dir, "home-ghsr/.local/state/ghsr")} {
 		u, _ := e.host.lookup(user)
-		got := serviceDrainPath(e.host, service.Spec{Kind: service.KindSystemdSystem, User: user, Home: u.HomeDir, Config: "/c.yaml"})
-		if filepath.Dir(got) != dir {
+		got := serviceDrainPaths(e.host, service.Spec{Kind: service.KindSystemdSystem, User: user, Home: u.HomeDir, Config: "/c.yaml"})
+		if len(got) != 1 || filepath.Dir(got[0]) != dir {
 			t.Errorf("%s: %s", user, got)
+		}
+	}
+	// A service running as the caller may use the caller's state directory.
+	u, _ := e.host.lookup("a")
+	got := serviceDrainPaths(e.host, service.Spec{Kind: service.KindSystemdUser, Home: u.HomeDir, Config: "/c.yaml"})
+	own, _ := stateDir()
+	if len(got) != 2 || filepath.Dir(got[1]) != own {
+		t.Errorf("own state dir missing: %s", got)
+	}
+}
+
+// Root reads a file another account controls: it must not hang on a FIFO,
+// follow a link or read without limit.
+func TestReadDrainUntrusted(t *testing.T) {
+	dir := t.TempDir()
+	real := filepath.Join(dir, "real")
+	os.WriteFile(real, []byte("99 ready\n"), 0o600)
+	if s, err := readDrain(real, 99); s != drainReady || err != nil {
+		t.Fatalf("%q %v", s, err)
+	}
+	link, fifo, big := filepath.Join(dir, "link"), filepath.Join(dir, "fifo"), filepath.Join(dir, "big")
+	os.Symlink(real, link)
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(big, []byte(strings.Repeat("9", 1000)), 0o600)
+	for _, p := range []string{link, fifo, dir} {
+		if s, err := readDrain(p, 99); err == nil {
+			t.Errorf("%s: read %q", p, s)
+		}
+	}
+	if s, err := readDrain(big, 99); s != "" || err != nil {
+		t.Errorf("big: %q %v", s, err)
+	}
+}
+
+func TestServiceDrainReportsProgress(t *testing.T) {
+	e, f := newDrainEnv(t)
+	e.host.drainReport = time.Millisecond
+	// The config is unreadable, so GitHub can't be asked about jobs.
+	os.WriteFile(e.cfg, []byte("nonsense"), 0o600)
+	if err := e.run(t, "service", "stop", "--drain", "--timeout", "50ms"); err != nil {
+		t.Fatal(err)
+	}
+	if f.signals != 1 || !strings.Contains(e.out.String(), "still draining after") || !strings.Contains(e.out.String(), "couldn't ask GitHub") {
+		t.Errorf("%s", e.out)
+	}
+}
+
+func TestInstallDrainNote(t *testing.T) {
+	e, f := newDrainEnv(t)
+	for _, args := range [][]string{{"--drain"}, {"--drain", "--no-start"}} {
+		if err := e.run(t, append([]string{"-c", e.cfg, "service", "install"}, args...)...); err != nil {
+			t.Fatal(err)
+		}
+		if f.signals != 0 || !strings.Contains(e.out.String(), "--drain had nothing to do") {
+			t.Errorf("%q: %d signals\n%s", args, f.signals, e.out)
 		}
 	}
 }
@@ -202,7 +259,7 @@ func TestSignals(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a := &app{}
-			d := &drain{started: make(chan struct{}), log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+			d := &drain{started: make(chan struct{}), path: filepath.Join(t.TempDir(), "x.drain"), log: slog.New(slog.NewTextHandler(io.Discard, nil))}
 			if tc.up {
 				a.drain.Store(d)
 			}
@@ -216,6 +273,9 @@ func TestSignals(t *testing.T) {
 			a.handleSignals(sigs, stop)
 			if closed(d.started) != tc.drain || closed(ctx.Done()) != tc.stopped {
 				t.Errorf("drain %v, stopped %v", closed(d.started), closed(ctx.Done()))
+			}
+			if s, _ := readDrain(d.path, os.Getpid()); (s == drainRunning) != tc.drain {
+				t.Errorf("recorded state %q", s)
 			}
 		})
 	}

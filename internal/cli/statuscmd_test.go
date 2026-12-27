@@ -238,7 +238,7 @@ func TestStatusOtherAccount(t *testing.T) {
 	os.Remove(filepath.Join(e.dir, "token")) // would be reported if it were read
 	e.rec.active = true
 
-	path := serviceDrainPath(e.host, service.Spec{Kind: service.KindSystemdSystem, User: "ghsr", Home: filepath.Join(e.dir, "home-ghsr"), Config: e.cfg})
+	path := serviceDrainPaths(e.host, service.Spec{Kind: service.KindSystemdSystem, User: "ghsr", Home: filepath.Join(e.dir, "home-ghsr"), Config: e.cfg})[0]
 	os.MkdirAll(filepath.Dir(path), 0o700)
 	for state, want := range map[string]bool{drainReady: false, drainRunning: true, drainDone: true} {
 		os.WriteFile(path, []byte("99 "+state+"\n"), 0o600)

@@ -99,14 +99,19 @@ the service. GitHub decides which runners are idle: it refuses to remove one
 that has a job, so a job that arrives just as the drain starts still runs.
 Jobs queued in the meantime wait on GitHub until ghsr is back.
 
+If GitHub can't be reached, ghsr can't tell which runners are idle. It keeps
+them all and tries again, so an idle one can still get a job. The command says
+what it is waiting for once a minute.
+
 There is no time limit unless you pass `--timeout`, but
-`resources.max_job_duration` still applies to each job. If you interrupt the
+`resources.max_job_duration` still applies to each runner. If you interrupt the
 command, the service still finishes its jobs. About a minute later it exits,
 and systemd or launchd starts it again, so run `ghsr service stop --drain`
 to the end if you want it to stay stopped.
 
 `ghsr service stop` without `--drain` cancels running jobs. In a terminal,
-the first Ctrl-C on `ghsr up` drains and the second cancels.
+the first Ctrl-C on `ghsr up` drains and the second cancels. To stop a job
+you don't trust at once, use `ghsr service stop`, or press Ctrl-C twice.
 
 A ghsr from before `--drain` can't be drained. The command says so and
 changes nothing, so restart that one without `--drain` when no jobs are

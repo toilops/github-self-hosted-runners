@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"net/http"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,6 +29,7 @@ import (
 type GitHub interface {
 	GenerateJITConfig(ctx context.Context, scope string, r github.JITRequest) (*github.JITRunner, error)
 	DeleteRunner(ctx context.Context, scope string, id int64) error
+	DeleteIdleRunner(ctx context.Context, scope string, id int64) error
 	ListRunners(ctx context.Context, scope string) ([]github.Runner, error)
 	RunnerGroupByName(ctx context.Context, org, name string) (*github.RunnerGroup, error)
 	RunnerGroupByID(ctx context.Context, org string, id int64) (*github.RunnerGroup, error)
@@ -440,7 +442,9 @@ func (s *Supervisor) slot(ctx, accept context.Context, p *pool, n int) {
 			continue
 		}
 		if accept.Err() != nil {
-			log.Error("runner failed", "err", err)
+			if !errors.Is(err, context.Canceled) {
+				log.Error("runner failed", "err", err)
+			}
 			return
 		}
 		failures++
@@ -578,8 +582,11 @@ func (s *Supervisor) releaseIdle(ctx, accept context.Context, p *pool, id int64,
 		wait = 2 * time.Second
 	}
 	for ctx.Err() == nil {
-		err := p.gh.DeleteRunner(ctx, p.runner.Scope(), id)
+		err := p.gh.DeleteIdleRunner(ctx, p.runner.Scope(), id)
 		if err == nil {
+			return true
+		}
+		if github.IsStatus(err, http.StatusNotFound) && s.unregistered(ctx, p, id) {
 			return true
 		}
 		if github.IsStatus(err, http.StatusUnprocessableEntity) {
@@ -601,6 +608,17 @@ func (s *Supervisor) releaseIdle(ctx, accept context.Context, p *pool, id int64,
 		wait = min(wait*2, time.Minute)
 	}
 	return false
+}
+
+// unregistered reports whether GitHub lists the pool's runners without this
+// one. A 404 alone doesn't mean that: it is also the answer when the
+// credential can no longer see the repository, while a job may be running.
+func (s *Supervisor) unregistered(ctx context.Context, p *pool, id int64) bool {
+	rs, err := p.gh.ListRunners(ctx, p.runner.Scope())
+	if err != nil {
+		return false
+	}
+	return !slices.ContainsFunc(rs, func(r github.Runner) bool { return r.ID == id })
 }
 
 // register asks for a JIT config, with a fresh name per attempt: the call

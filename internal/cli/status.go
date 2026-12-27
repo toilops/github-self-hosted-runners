@@ -173,7 +173,7 @@ func (a *app) serviceStatusQuery(ctx context.Context, m *service.Manager, q *sta
 		return fmt.Errorf("%w\n(this is the config the installed service uses; pass -c to use another)", err)
 	}
 	if st, err := m.State(ctx); err == nil && st.Running {
-		q.draining = isDraining(serviceDrainPath(h, m.Spec), st.PID)
+		q.draining = isDraining(serviceDrainPaths(h, m.Spec), st.PID)
 	}
 	return nil
 }
@@ -187,12 +187,12 @@ func (a *app) draining() bool {
 		return false
 	}
 	pid, held := lockHolder(own)
-	return held && isDraining(drainPath(dir, own), pid)
+	return held && isDraining([]string{drainPath(dir, own)}, pid)
 }
 
-func isDraining(path string, pid int) bool {
-	state, err := readDrain(path, pid)
-	return err == nil && (state == drainRunning || state == drainDone)
+func isDraining(paths []string, pid int) bool {
+	_, state, _ := findDrain(paths, pid) // unreadable: don't know, so no
+	return state == drainRunning || state == drainDone
 }
 
 // status gathers the report. Only Docker is essential: whatever GitHub or a

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -33,7 +34,7 @@ const drainHold = time.Minute
 // Drain states in the state file.
 const (
 	drainReady   = "ready"    // running, and understands SIGUSR1
-	drainRunning = "draining" // finishing jobs, taking no new ones
+	drainRunning = "draining" // finishing jobs
 	drainDone    = "drained"  // no jobs left, waiting to be stopped
 )
 
@@ -74,7 +75,6 @@ func (d *drain) begin(service bool) bool {
 		return false
 	}
 	d.service = service
-	// Only ghsr status needs this, so failing to write it stops nothing.
 	if err := d.write(drainRunning); err != nil {
 		d.log.Warn("could not record that a drain started", "err", err)
 	}
@@ -130,25 +130,57 @@ func (a *app) handleSignals(sigs <-chan os.Signal, stop func()) {
 
 func drainPath(dir, own string) string { return filepath.Join(dir, own+".drain") }
 
-// serviceDrainPath is the state file of an installed service, which may run
-// as another user than whoever asks.
-func serviceDrainPath(h *host, spec service.Spec) string {
-	dir := homeStateDir(spec.Home)
+// serviceDrainPaths are the places an installed service, which may run as
+// another user than whoever asks, can keep its state file.
+func serviceDrainPaths(h *host, spec service.Spec) []string {
+	own := owner(spec.Config)
 	if spec.Kind == service.KindSystemdSystem {
 		if u, err := h.lookup(spec.User); err == nil && u.Uid == "0" {
-			dir = rootStateDir
+			return []string{drainPath(rootStateDir, own)}
 		}
 	}
-	return drainPath(dir, owner(spec.Config))
+	paths := []string{drainPath(userStateDir(spec.Home), own)}
+	if runsAsCaller(h, spec) {
+		// The service may have been given our $XDG_STATE_HOME.
+		if dir, err := stateDir(); err == nil {
+			paths = append(paths, drainPath(dir, own))
+		}
+	}
+	return paths
+}
+
+// findDrain returns the first of paths that process pid keeps its state in,
+// and that state, or "" if it is in none of them.
+func findDrain(paths []string, pid int) (path, state string, err error) {
+	for _, p := range paths {
+		s, rerr := readDrain(p, pid)
+		if s != "" {
+			return p, s, nil
+		}
+		err = errors.Join(err, rerr)
+	}
+	return "", "", err
 }
 
 // readDrain returns the state recorded by process pid, or "" if there is
-// none: the file is missing or was left by another process.
+// none: the file is missing or was left by another process. Root may be
+// reading a file that the service's account controls, so it only reads a
+// little of a regular file.
 func readDrain(path string, pid int) (string, error) {
-	data, err := os.ReadFile(path)
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if errors.Is(err, os.ErrNotExist) {
 		return "", nil
 	}
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	if fi, err := f.Stat(); err != nil {
+		return "", err
+	} else if !fi.Mode().IsRegular() {
+		return "", fmt.Errorf("%s is not a regular file", path)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, 64))
 	if err != nil {
 		return "", err
 	}
@@ -201,8 +233,7 @@ func (a *app) drainService(ctx context.Context, h *host, m *service.Manager, o d
 	if err != nil {
 		return err
 	}
-	path := serviceDrainPath(h, spec)
-	state, err := readDrain(path, st.PID)
+	path, state, err := findDrain(serviceDrainPaths(h, spec), st.PID)
 	if err != nil {
 		return err
 	}
@@ -221,6 +252,9 @@ func (a *app) drainService(ctx context.Context, h *host, m *service.Manager, o d
 	}
 	tick := time.NewTicker(h.drainPoll)
 	defer tick.Stop()
+	report := time.NewTicker(h.drainReport)
+	defer report.Stop()
+	start := time.Now()
 	for {
 		// The process first: it removes the file as it exits.
 		gone := errors.Is(h.kill(st.PID, 0), syscall.ESRCH)
@@ -238,7 +272,28 @@ func (a *app) drainService(ctx context.Context, h *host, m *service.Manager, o d
 		case <-timeout:
 			fmt.Fprintf(a.errOut, "warning: jobs still running after %s; cancelling them\n", o.timeout)
 			return nil
+		case <-report.C:
+			a.reportDrain(ctx, h, spec, time.Since(start), o)
 		case <-tick.C:
 		}
 	}
+}
+
+// reportDrain says what a drain that is taking a while is waiting for.
+func (a *app) reportDrain(ctx context.Context, h *host, spec service.Spec, waited time.Duration, o drainOpts) {
+	n, err := a.busyJobs(ctx, h, spec)
+	if ctx.Err() != nil {
+		return
+	}
+	why := fmt.Sprintf("%d job(s) running", n)
+	switch {
+	case err != nil:
+		why = fmt.Sprintf("couldn't ask GitHub which runners are busy (%v); until ghsr can, it keeps idle runners too, and they may still get a job", err)
+	case n == 0:
+		why = "no jobs running according to GitHub, but some runners are still being removed; ghsr logs says why"
+	}
+	if o.timeout == 0 {
+		why += ". To limit the wait, press Ctrl-C and run this again with --timeout"
+	}
+	fmt.Fprintf(a.errOut, "still draining after %s: %s\n", waited.Round(time.Second), why)
 }
