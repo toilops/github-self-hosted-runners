@@ -1,6 +1,8 @@
 #!/bin/bash
 # Stand-in for the runner's run.sh: reports what a job would see.
 say() { echo "fake-runner: $*"; }
+stamp() { date -u '+%Y-%m-%d %H:%M:%SZ'; }
+echo "$(stamp): Running job: e2e job"
 say "args=$*"
 say "uid=$(id -u)"
 say "jit-env=${GHSR_JIT_CONFIG:-unset} trap=${RUNNER_MANUALLY_TRAP_SIG:-unset}"
@@ -23,4 +25,5 @@ else say "ipv6 ON"; fi
 case "$*" in
   *sleep*) trap 'say "got SIGTERM"; exit 143' TERM; say "waiting for a job"; sleep 300 & wait; exit 0 ;;
 esac
+echo "$(stamp): Job e2e job completed with result: Failed"
 say "job done"

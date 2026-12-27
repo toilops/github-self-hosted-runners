@@ -166,7 +166,7 @@ func (s *Supervisor) cleanLeftovers(ctx context.Context) error {
 	for _, c := range cs {
 		switch {
 		case c.Labels[docker.LabelOwner] == s.Owner:
-			s.Log.Info("removing a container left by an earlier run", "container", c.Name)
+			s.Log.Info("removing a container left by an earlier run", "runner", c.Labels[docker.LabelRunner], "container", c.Name)
 			s.Docker.RemoveForce(ctx, c.Name)
 		case ours[c.Labels[docker.LabelRunner]]:
 			return fmt.Errorf("container %s for runner %q belongs to another ghsr instance on this Docker; stop that one first (or rename this runner)", c.Name, c.Labels[docker.LabelRunner])
@@ -380,6 +380,7 @@ func (s *Supervisor) once(ctx context.Context, p *pool, container string, log *s
 
 	labels := s.labels(p, "job")
 	labels[docker.LabelRunnerID] = strconv.FormatInt(reg.ID, 10)
+	labels[docker.LabelRunnerName] = reg.Name
 	res := p.runner.Resources
 	spec := docker.RunSpec{
 		Name:        container,
@@ -394,9 +395,17 @@ func (s *Supervisor) once(ctx context.Context, p *pool, container string, log *s
 		Disk:        res.Disk,
 		MaxDuration: res.MaxJob(),
 	}
-	out := &prefixWriter{w: s.JobOutput, prefix: container + " | "}
+	var job JobLog
+	out := &prefixWriter{w: s.JobOutput, prefix: container + " | ", line: func(l string) {
+		if job.Observe(l) {
+			log.Info("job started", "name", reg.Name, "id", reg.ID, "job", job.Job)
+		}
+	}}
 	result, runErr := s.Docker.Run(ctx, spec, out)
 	out.Flush()
+	if job.Job != "" {
+		log = log.With("job", job.Job)
+	}
 
 	// A clean exit means the job ran and GitHub removed the ephemeral
 	// registration. Anything else (a crash, a stop, a timeout) may leave it.
@@ -418,7 +427,13 @@ func (s *Supervisor) once(ctx context.Context, p *pool, container string, log *s
 	case result.ExitCode != 0:
 		return fmt.Errorf("container exited with status %d", result.ExitCode)
 	}
-	log.Info("job finished", "id", reg.ID)
+	// The container exits cleanly whether the job passed or failed; only the
+	// runner's own output says which.
+	attrs := []any{"name", reg.Name, "id", reg.ID}
+	if job.Result != "" {
+		attrs = append(attrs, "result", job.Result, "took", job.Finished.Sub(job.Started))
+	}
+	log.Info("job finished", attrs...)
 	return nil
 }
 
@@ -512,11 +527,13 @@ func randomSuffix() string {
 	return hex.EncodeToString(b)
 }
 
-// prefixWriter prefixes each line written to it.
+// prefixWriter prefixes each line written to it, and shows line each one
+// without the prefix.
 type prefixWriter struct {
 	mu     sync.Mutex
 	w      io.Writer
 	prefix string
+	line   func(string)
 	buf    []byte
 }
 
@@ -532,6 +549,9 @@ func (p *prefixWriter) Write(b []byte) (int, error) {
 		if _, err := fmt.Fprintf(p.w, "%s%s\n", p.prefix, p.buf[:i]); err != nil {
 			return 0, err
 		}
+		if p.line != nil {
+			p.line(string(p.buf[:i]))
+		}
 		p.buf = p.buf[i+1:]
 	}
 	return len(b), nil
@@ -542,6 +562,9 @@ func (p *prefixWriter) Flush() {
 	defer p.mu.Unlock()
 	if len(p.buf) > 0 {
 		fmt.Fprintf(p.w, "%s%s\n", p.prefix, p.buf)
+		if p.line != nil {
+			p.line(string(p.buf))
+		}
 		p.buf = nil
 	}
 }

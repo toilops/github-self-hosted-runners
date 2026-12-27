@@ -12,6 +12,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -85,6 +86,7 @@ runners: [{name: e2e, repository: octo/e2e, count: 2, labels: [e2e], resources: 
 	}
 	gh := &fakeGitHub{}
 	out := &strings.Builder{}
+	var logged bytes.Buffer
 	s := &Supervisor{
 		Config:    c,
 		GitHubFor: func(config.Runner) GitHub { return gh },
@@ -93,7 +95,7 @@ runners: [{name: e2e, repository: octo/e2e, count: 2, labels: [e2e], resources: 
 		Firewall:  &firewall.Netns{Docker: d, Policy: firewall.Policy{AllowDNS: c.Network.AllowDNS}},
 		Arch:      "x64",
 		Owner:     "e2e",
-		Log:       slog.New(slog.NewTextHandler(os.Stderr, nil)),
+		Log:       slog.New(slog.NewTextHandler(io.MultiWriter(os.Stderr, &logged), nil)),
 		JobOutput: &syncWriter{w: out},
 		Backoff:   time.Second,
 	}
@@ -108,6 +110,9 @@ runners: [{name: e2e, repository: octo/e2e, count: 2, labels: [e2e], resources: 
 	}
 	log := syncString(s, out)
 	t.Logf("job output:\n%s", log)
+	if !regexp.MustCompile(`msg="job finished" .*job="e2e job" .*result=failed took=`).MatchString(logged.String()) {
+		t.Errorf("ghsr didn't log the job's result:\n%s", logged.String())
+	}
 	for _, want := range []string{
 		"fake-runner: args=--jitconfig jit-e2e-",
 		"fake-runner: uid=1001",

@@ -62,5 +62,6 @@ starts; `ghsr down` does it now.
 
 ```sh
 ghsr logs -f            # the service's output, job logs included
+ghsr logs -f --pool app # only one runner pool
 ghsr up -v              # or run in the foreground with debug logging
 ```

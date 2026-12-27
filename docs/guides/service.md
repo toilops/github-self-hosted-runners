@@ -22,11 +22,47 @@ remove their registrations.
 
 ```sh
 ghsr service status            # installed? running? pid
+ghsr status                    # what each runner is doing
 ghsr logs -f                   # follow its output, job logs included
 ghsr service restart           # e.g. after editing the config
 ghsr service stop | start
 ghsr service uninstall
 ```
+
+## What the runners are doing
+
+`ghsr status` shows every runner on this machine, whether it is waiting or
+working, which job it has and for how long:
+
+```text
+POOL  RUNNER        STATE  JOB    FOR
+app   app-1a2b3c4d  busy   build  4m
+app   app-5e6f7a8b  idle   -      22m
+```
+
+It uses the installed service's config unless you pass `-c`. GitHub says
+which runners are busy; the job's name comes from the runner's own output,
+so it can be missing if a new runner version words that differently. If
+GitHub can't be reached, `status` relies on that output alone and says so.
+`ghsr status --json` prints the same for scripts and monitoring.
+
+The log has a line when a job starts and one with its result when it ends:
+
+```text
+level=INFO msg="job started" runner=app slot=1 name=app-1a2b3c4d id=42 job=build
+level=INFO msg="job finished" runner=app slot=1 job=build name=app-1a2b3c4d id=42 result=failed took=4m12s
+```
+
+To follow one runner pool, use its name from the config:
+
+```sh
+ghsr logs -f --pool app
+```
+
+That shows the pool's job output and what ghsr logged about it. With
+`--pool`, `-n` counts the pool's own lines.
+
+## Upgrading and restarting
 
 After upgrading or moving `ghsr` or the config, run `ghsr service install`
 again: it rewrites the unit and restarts the service only if the unit

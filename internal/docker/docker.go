@@ -23,12 +23,13 @@ import (
 
 // Labels ghsr puts on everything it creates.
 const (
-	LabelManaged  = "dev.ghsr.managed"
-	LabelOwner    = "dev.ghsr.owner" // which ghsr installation (config) started it
-	LabelRunner   = "dev.ghsr.runner"
-	LabelRunnerID = "dev.ghsr.runner-id"
-	LabelScope    = "dev.ghsr.scope"
-	LabelRole     = "dev.ghsr.role" // job or net
+	LabelManaged    = "dev.ghsr.managed"
+	LabelOwner      = "dev.ghsr.owner"       // which ghsr installation (config) started it
+	LabelRunner     = "dev.ghsr.runner"      // the pool
+	LabelRunnerID   = "dev.ghsr.runner-id"   // GitHub's ID for the runner
+	LabelRunnerName = "dev.ghsr.runner-name" // its name on GitHub
+	LabelScope      = "dev.ghsr.scope"
+	LabelRole       = "dev.ghsr.role" // job or net
 )
 
 // CLI runs docker commands.
@@ -381,7 +382,9 @@ func (d *CLI) NetAdmin(ctx context.Context, image, netContainer string, stdin []
 type Container struct {
 	Name   string
 	Status string
-	Labels map[string]string
+	// Started is when it started; zero if it hasn't yet.
+	Started time.Time
+	Labels  map[string]string
 }
 
 // ListManaged lists ghsr containers (running or not).
@@ -400,16 +403,43 @@ func (d *CLI) ListManaged(ctx context.Context) ([]Container, error) {
 			continue
 		}
 		var raw struct {
-			Name   string
-			State  struct{ Status string }
+			Name  string
+			State struct {
+				Status    string
+				StartedAt time.Time
+			}
 			Config struct{ Labels map[string]string }
 		}
 		if err := json.Unmarshal([]byte(line), &raw); err != nil {
 			return nil, fmt.Errorf("docker inspect: %w", err)
 		}
-		cs = append(cs, Container{Name: strings.TrimPrefix(raw.Name, "/"), Status: raw.State.Status, Labels: raw.Config.Labels})
+		cs = append(cs, Container{Name: strings.TrimPrefix(raw.Name, "/"), Status: raw.State.Status, Started: raw.State.StartedAt, Labels: raw.Config.Labels})
 	}
 	return cs, nil
+}
+
+// Logs calls line with each line a container has printed so far.
+func (d *CLI) Logs(ctx context.Context, name string, line func(string)) error {
+	cmd := exec.CommandContext(ctx, d.Bin, "logs", name)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	sc := bufio.NewScanner(stdout)
+	sc.Buffer(make([]byte, 64*1024), 1024*1024)
+	for sc.Scan() {
+		line(sc.Text())
+	}
+	_, _ = io.Copy(io.Discard, stdout) // after a line too long to scan
+	if err := cmd.Wait(); err != nil {
+		return fmt.Errorf("docker logs %s: %w: %s", name, err, strings.TrimSpace(stderr.String()))
+	}
+	return nil
 }
 
 // Stop stops a container, giving it time to cancel its job.

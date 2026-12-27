@@ -16,7 +16,6 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
-	"text/tabwriter"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -422,58 +421,6 @@ running.`,
 				}
 			}
 			return nil
-		},
-	}
-}
-
-func (a *app) statusCmd() *cobra.Command {
-	return &cobra.Command{
-		Use:   "status",
-		Short: "Show the runner image and the job containers on this machine",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			ctx := cmd.Context()
-			c, err := a.loadConfig()
-			if err != nil {
-				return err
-			}
-			m := a.images(c)
-			info, err := m.CurrentInfo(ctx)
-			if err != nil {
-				return err
-			}
-			if info == nil {
-				fmt.Fprintf(a.out, "image:    %s (not built yet; ghsr ships runner %s)\n", m.Current(), image.EmbeddedVersion())
-			} else {
-				fmt.Fprintf(a.out, "image:    %s  runner %s  base %s\n", m.Current(), info[image.LabelRunnerVersion], info[image.LabelBaseDigest])
-			}
-			fw := "on (inside each job's network namespace)"
-			if !c.Network.FirewallEnabled() {
-				fw = "OFF: jobs can reach your LAN, this host and cloud metadata"
-			}
-			fmt.Fprintf(a.out, "firewall: %s\n", fw)
-			cs, err := a.docker.ListManaged(ctx)
-			if err != nil {
-				return err
-			}
-			own := owner(a.configPath)
-			tw := tabwriter.NewWriter(a.out, 0, 4, 2, ' ', 0)
-			n := 0
-			for _, ct := range cs {
-				if ct.Labels[docker.LabelOwner] != own || ct.Labels[docker.LabelRole] != "job" {
-					continue
-				}
-				if n == 0 {
-					fmt.Fprintln(tw, "CONTAINER\tRUNNER\tSCOPE\tRUNNER ID\tSTATUS")
-				}
-				n++
-				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", ct.Name, ct.Labels[docker.LabelRunner], ct.Labels[docker.LabelScope], ct.Labels[docker.LabelRunnerID], ct.Status)
-			}
-			if n == 0 {
-				fmt.Fprintln(a.out, "no runner containers running")
-				return nil
-			}
-			return tw.Flush()
 		},
 	}
 }

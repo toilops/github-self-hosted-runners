@@ -156,6 +156,19 @@ func (a *app) serviceManager(cmd *cobra.Command, o serviceOpts, install bool) (*
 	return m, nil
 }
 
+// useServiceConfig switches to the installed service's config, unless the
+// caller chose one with -c or $GHSR_CONFIG. It returns the service's
+// manager (nil if this machine can't have one) and whether it switched.
+func (a *app) useServiceConfig(cmd *cobra.Command) (*service.Manager, bool) {
+	m, _ := a.serviceManager(cmd, serviceOpts{name: service.DefaultName}, false)
+	explicit := cmd.Flags().Changed("config") || os.Getenv("GHSR_CONFIG") != ""
+	if m == nil || explicit || !m.Installed() || m.Spec.Config == "" {
+		return m, false
+	}
+	a.configPath = m.Spec.Config
+	return m, true
+}
+
 // systemdCredentials are the systemd-creds secrets a config uses.
 func systemdCredentials(c *config.Config) []string {
 	var names []string
@@ -610,14 +623,21 @@ func systemFlag(h *host, s service.Spec) string {
 
 func (a *app) logsCmd() *cobra.Command {
 	var o serviceOpts
-	var lines int
-	var follow bool
+	var opts service.LogOptions
+	var pool string
 	cmd := &cobra.Command{
 		Use:   "logs",
 		Short: "Show the background service's output (ghsr service install)",
 		Long: `Shows what ghsr up has logged while running as a service: from the systemd
 journal on Linux, or ~/Library/Logs/ghsr/ on macOS. Job output is included.
-When you run ghsr up in a terminal, its output goes there instead.`,
+When you run ghsr up in a terminal, its output goes there instead.
+
+--pool shows one runner pool: its jobs' output and what ghsr logged about
+it. Messages that aren't about any one pool, such as image updates, are left
+out.`,
+		Example: `  ghsr logs -f
+  ghsr logs -f --pool my-app
+  ghsr logs -n 500 --pool my-app`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			m, err := a.serviceManager(cmd, o, false)
@@ -627,11 +647,65 @@ When you run ghsr up in a terminal, its output goes there instead.`,
 			if !m.Installed() {
 				return errors.New("ghsr isn't running as a service, so there are no service logs; `ghsr up` prints to its terminal (install the service with: ghsr service install)")
 			}
-			return m.Logs(cmd.Context(), a.out, a.errOut, lines, follow)
+			if cmd.Flags().Changed("pool") {
+				if pool == "" {
+					return usageError{errors.New("--pool needs a runner pool's name from the config")}
+				}
+				a.notePoolUnknown(pool, m.Spec)
+				opts.Match = poolLines(pool)
+			}
+			return m.Logs(cmd.Context(), a.out, a.errOut, opts)
 		},
 	}
 	o.flags(cmd, false)
-	cmd.Flags().IntVarP(&lines, "lines", "n", 100, "number of recent lines to show")
-	cmd.Flags().BoolVarP(&follow, "follow", "f", false, "keep printing new lines until Ctrl-C")
+	cmd.Flags().IntVarP(&opts.Lines, "lines", "n", 100, "number of recent lines to show")
+	cmd.Flags().BoolVarP(&opts.Follow, "follow", "f", false, "keep printing new lines until Ctrl-C")
+	cmd.Flags().StringVar(&pool, "pool", "", "show only this runner pool (a runner's name in the config)")
 	return cmd
+}
+
+// notePoolUnknown warns about a pool the service's config doesn't have. It
+// is only a note: a pool that was removed or renamed still has old logs.
+func (a *app) notePoolUnknown(pool string, spec service.Spec) {
+	h, err := a.hostInfo()
+	if err != nil {
+		return
+	}
+	c, err := a.serviceConfig(h, spec)
+	if err != nil {
+		return // not readable by this user; the logs may still be
+	}
+	var names []string
+	for _, r := range c.Runners {
+		if r.Name == pool {
+			return
+		}
+		names = append(names, r.Name)
+	}
+	fmt.Fprintf(a.errOut, "note: no runner pool %q in %s (it has %s)\n", pool, spec.Config, strings.Join(names, ", "))
+}
+
+var (
+	// journalPrefixRE is what journalctl puts before a message: "Jan 02
+	// 15:04:05 host ghsr[123]: ". The macOS log file has no prefix.
+	journalPrefixRE = regexp.MustCompile(`^\S+ +\d+ [\d:]+ \S+ \S+\[\d+\]: `)
+	// outputPrefixRE is what ghsr up puts before a runner's output:
+	// "ghsr-<pool>-<slot> | ".
+	outputPrefixRE = regexp.MustCompile(`^ghsr-(\S+)-\d+ \| `)
+)
+
+// poolLines matches the lines of the service's log that belong to a pool:
+// its runners' output, and ghsr's own messages about it.
+func poolLines(pool string) func(string) bool {
+	attr := regexp.MustCompile(` runner=` + regexp.QuoteMeta(pool) + `( |$)`)
+	fatal := fmt.Sprintf("ghsr: runner %q: ", pool)
+	return func(line string) bool {
+		line = line[len(journalPrefixRE.FindString(line)):]
+		// Decide a runner's output by its prefix alone: a job can print
+		// anything after it.
+		if m := outputPrefixRE.FindStringSubmatch(line); m != nil {
+			return m[1] == pool
+		}
+		return attr.MatchString(line) || strings.HasPrefix(line, fatal)
+	}
 }
