@@ -8,6 +8,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -172,6 +174,40 @@ func TestExtraBuiltInOneBuild(t *testing.T) {
 	os.WriteFile(extra, []byte("FROM ubuntu\n"), 0o644)
 	if _, err := m.Stale(ctx, "2.400.0"); err == nil {
 		t.Error("extra without FROM ${GHSR_BASE} accepted")
+	}
+}
+
+func TestDindBuiltWithRunner(t *testing.T) {
+	d := newFakeDocker()
+	m := newManager(d)
+	ctx := context.Background()
+	if _, err := m.Ensure(ctx, "2.400.0"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.ResolveDind(ctx); err == nil {
+		t.Error("sidecar image built without a pool that uses it")
+	}
+	// Turning docker: dind on later builds it, once.
+	m.Dind = true
+	if built, err := m.Ensure(ctx, "2.400.0"); err != nil || !built {
+		t.Fatalf("Ensure: %v %v", built, err)
+	}
+	if built, _ := m.Ensure(ctx, "2.400.0"); built {
+		t.Error("rebuilt up-to-date images")
+	}
+	if id, err := m.ResolveDind(ctx); err != nil || id != "sha256:localhost/ghsr-runner:current-dind" {
+		t.Errorf("ResolveDind: %q %v", id, err)
+	}
+	if !strings.Contains(d.dockerfile, "\nFROM ghcr.io/actions/actions-runner:2.400.0@sha256:abab") || !regexp.MustCompile(`(?m)^FROM docker\.io/library/docker:\S+@sha256:[0-9a-f]{64} AS`).MatchString(d.dockerfile) || !strings.HasPrefix(d.dockerfile, "ARG GHSR_BASE=ghsr-base\n") {
+		t.Errorf("sidecar Dockerfile:\n%s", d.dockerfile)
+	}
+	if _, err := m.Ensure(ctx, "2.401.0"); err != nil {
+		t.Fatal(err)
+	}
+	removed, _ := m.Prune(ctx)
+	slices.Sort(removed)
+	if strings.Join(removed, " ") != "localhost/ghsr-runner:2.400.0 localhost/ghsr-runner:2.400.0-dind" {
+		t.Errorf("prune removed %v", removed)
 	}
 }
 

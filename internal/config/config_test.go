@@ -33,6 +33,9 @@ func TestParseDefaults(t *testing.T) {
 	if !c.Network.FirewallEnabled() {
 		t.Error("firewall should default on")
 	}
+	if c.UsesDind() {
+		t.Error("docker should default off")
+	}
 	ui, org := c.Runners[0], c.Runners[1]
 	if ui.Count != 1 || ui.Resources.CPUs != "2" || ui.Resources.Memory != "4g" || ui.Resources.PidsLimit != DefaultPidsLimit || ui.Resources.MaxJob() != 6*time.Hour {
 		t.Errorf("runner defaults: %+v", ui)
@@ -83,6 +86,9 @@ func TestParseErrors(t *testing.T) {
 		"max job":       {"auth: {token: {env: X}}\nrunners: [{name: a, repository: o/r, labels: [l], resources: {max_job_duration: 5s}}]", "max_job_duration"},
 		"disk":          {"auth: {token: {env: X}}\nrunners: [{name: a, repository: o/r, labels: [l], resources: {disk: big}}]", "disk"},
 		"block":         {"auth: {token: {env: X}}\nnetwork: {block: [10.0.0.1]}\nrunners: [{name: a, repository: o/r, labels: [l]}]", "CIDR"},
+		"docker":        {"auth: {token: {env: X}}\nrunners: [{name: a, repository: o/r, labels: [l], docker: socket}]", "off or dind"},
+		"docker public": {"auth: {token: {env: X}}\nrunners: [{name: a, repository: o/r, labels: [l], docker: dind, allow_public: true}]", "allow_public"},
+		"docker disk":   {"auth: {token: {env: X}}\nrunners: [{name: a, repository: o/r, labels: [l], docker: dind, resources: {disk: 20g}}]", "can't be enforced"},
 		"bad memory":    {"auth: {token: {env: X}}\nrunners: [{name: a, repository: o/r, labels: [l], resources: {memory: lots}}]", "memory"},
 	} {
 		t.Run(name, func(t *testing.T) {

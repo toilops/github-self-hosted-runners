@@ -44,9 +44,10 @@ jobs:
   leftover processes, no shared tool cache volume. Use `actions/cache` as
   you would on GitHub-hosted runners.
 - **No `sudo`** and no root: jobs run as uid 1001. Install system packages
-  into the image instead ([Node in the image](node-image.md)).
-- **No Docker.** No socket is mounted, so `docker build` and service
-  containers don't work in ghsr jobs.
+  into the image instead ([Node in the image](node-image.md)). A `sudo`
+  stub says so in the job log.
+- **No Docker by default.** `docker build`, `services:` and `container:`
+  need a pool with [`docker: dind`](../guides/docker.md).
 - **Internet, not the LAN.** Jobs reach the internet, but not private
   addresses, the host or cloud metadata ([Security model](../security.md)).
 - `setup-*` actions work as usual and download into the job's container.

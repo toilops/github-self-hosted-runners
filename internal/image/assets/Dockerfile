@@ -18,7 +18,7 @@ USER root
 #   namespace from a short-lived helper with CAP_NET_ADMIN. Job steps never
 #   have that capability, so they can't change the rules.
 # Then remove sudo entirely: jobs run as `runner` and must not be able to
-# become root.
+# become root. A stub in its place says what to do instead.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends zstd ca-certificates iptables \
  && (gpasswd -d runner sudo || true) \
@@ -27,6 +27,12 @@ RUN apt-get update \
  && rm -rf /etc/sudoers.d \
  && apt-get autoremove -y \
  && rm -rf /var/lib/apt/lists/*
+
+COPY --chmod=0755 <<'EOF' /usr/local/bin/sudo
+#!/bin/sh
+echo "sudo: not available, ghsr jobs run without root. To install packages, add them to the runner image with image.extra: https://toilops.github.io/github-self-hosted-runners/guides/image/#adding-tools-to-the-image" >&2
+exit 1
+EOF
 
 # Workspace and tool cache owned by `runner`; upstream makes $HOME
 # world-writable, close that. The tool cache is in the image, not a volume:

@@ -150,6 +150,22 @@ type Runner struct {
 	// AllowPublic lets a runner serve a public repository. Anyone who can
 	// open a pull request could then run code on this machine.
 	AllowPublic bool `yaml:"allow_public"`
+	// Docker is off (default) or dind: give each job its own rootless
+	// Docker daemon. For trusted repositories only; see docs/security.md.
+	Docker string `yaml:"docker"`
+}
+
+// DockerDind reports whether jobs get a Docker daemon of their own.
+func (r Runner) DockerDind() bool { return r.Docker == "dind" }
+
+// UsesDind reports whether any runner pool has docker: dind.
+func (c *Config) UsesDind() bool {
+	for _, r := range c.Runners {
+		if r.DockerDind() {
+			return true
+		}
+	}
+	return false
 }
 
 // Resources are per-container limits.
@@ -455,6 +471,18 @@ func (c *Config) Validate() error {
 		}
 		if r.Resources.Disk != "" && !sizeRE.MatchString(r.Resources.Disk) {
 			bad("%s: resources.disk must look like 20g", where)
+		}
+		switch r.Docker {
+		case "", "off":
+		case "dind":
+			if r.AllowPublic {
+				bad("%s: docker: dind can't be combined with allow_public: it weakens the sandbox, so it is only for repositories you trust", where)
+			}
+			if r.Resources.Disk != "" {
+				bad("%s: resources.disk can't be enforced with docker: dind (images and the workspace are in volumes); remove one of them", where)
+			}
+		default:
+			bad("%s: docker must be off or dind", where)
 		}
 	}
 	return errors.Join(errs...)

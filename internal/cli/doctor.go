@@ -68,8 +68,9 @@ func (a *app) doctorCmd() *cobra.Command {
 credential (and this machine's clock, which GitHub App tokens depend on),
 each runner pool's access and public-repository safety, the runners GitHub
 sees online, Docker, the runner image and whether it is current, that the
-egress firewall can be applied, and the background service. Exits non-zero
-if anything would stop ghsr from serving jobs.`,
+egress firewall can be applied, that jobs' own Docker daemons start (for
+pools with docker: dind), and the background service. Exits non-zero if
+anything would stop ghsr from serving jobs.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx, cancel := context.WithTimeout(cmd.Context(), doctorTimeout)
@@ -125,6 +126,7 @@ func (a *app) doctor(ctx context.Context, cmd *cobra.Command, r *report) {
 	if dockerErr == nil {
 		a.doctorImage(ctx, c, r)
 		a.doctorFirewall(ctx, c, r)
+		a.doctorDind(ctx, c, r)
 	}
 	a.doctorService(ctx, m, r)
 }
@@ -318,6 +320,39 @@ func (a *app) doctorFirewall(ctx context.Context, c *config.Config, r *report) {
 	}
 	cleanup()
 	r.ok("firewall", "rules load in a job's network namespace")
+}
+
+// doctorDind starts a job's Docker daemon the way ghsr up does.
+func (a *app) doctorDind(ctx context.Context, c *config.Config, r *report) {
+	if !c.UsesDind() {
+		return
+	}
+	const topic = "docker jobs"
+	img, err := a.images(c).ResolveDind(ctx)
+	if err != nil {
+		r.warn(topic, "the Docker sidecar image isn't built yet", "ghsr up builds it on start, or run: ghsr image build")
+		return
+	}
+	sc, err := a.docker.StartSidecar(ctx, docker.SidecarSpec{
+		Name:    fmt.Sprintf("ghsr-Doctor-%d-docker", os.Getpid()),
+		Image:   img,
+		Network: "none",
+		Labels: map[string]string{
+			docker.LabelManaged: "true",
+			docker.LabelOwner:   owner(a.configPath),
+			docker.LabelRunner:  "ghsr-Doctor",
+			docker.LabelRole:    "docker",
+		},
+		CPUs:      config.DefaultCPUs,
+		Memory:    config.DefaultMemory,
+		PidsLimit: config.DefaultPidsLimit,
+	})
+	if err != nil {
+		r.fail(topic, err.Error(), "pools with docker: dind won't take jobs until this works")
+		return
+	}
+	sc.Remove()
+	r.ok(topic, "a job's own rootless Docker daemon starts")
 }
 
 func (a *app) doctorService(ctx context.Context, m *service.Manager, r *report) {

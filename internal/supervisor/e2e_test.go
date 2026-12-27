@@ -12,8 +12,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"os"
 	"os/exec"
 	"regexp"
@@ -29,13 +31,16 @@ import (
 )
 
 type e2eImages struct {
-	d   *docker.CLI
-	ref string
+	d    *docker.CLI
+	ref  string
+	dind string
 }
 
-func (i e2eImages) Current() string { return i.ref }
-func (i e2eImages) Resolve(ctx context.Context) (string, error) {
-	id, _, ok, err := i.d.ImageInspect(ctx, i.ref)
+func (i e2eImages) Current() string                                 { return i.ref }
+func (i e2eImages) Resolve(ctx context.Context) (string, error)     { return i.resolve(ctx, i.ref) }
+func (i e2eImages) ResolveDind(ctx context.Context) (string, error) { return i.resolve(ctx, i.dind) }
+func (i e2eImages) resolve(ctx context.Context, ref string) (string, error) {
+	id, _, ok, err := i.d.ImageInspect(ctx, ref)
 	if err == nil && !ok {
 		err = errors.New("e2e image missing")
 	}
@@ -48,25 +53,40 @@ func (e2eImages) Latest(context.Context, string) (image.Candidate, error) {
 func (e2eImages) Ensure(context.Context, string) (bool, error) { return false, nil }
 func (e2eImages) Prune(context.Context) ([]string, error)      { return nil, nil }
 
-// buildE2EImage builds ghsr's embedded Dockerfile on the stand-in base.
-func buildE2EImage(t *testing.T, d *docker.CLI) string {
+// buildE2EImages builds ghsr's embedded Dockerfile on the stand-in base and,
+// if dind, the Docker sidecar on top of it.
+func buildE2EImages(t *testing.T, d *docker.CLI, dind bool) e2eImages {
 	t.Helper()
-	base := "ghsr-e2e/actions-runner:standin"
-	if out, err := exec.Command(d.Bin, "build", "-q", "-t", base, "testdata/standin").CombinedOutput(); err != nil {
-		t.Fatalf("building stand-in base: %v\n%s", err, out)
-	}
-	df, err := image.Dockerfile(image.EmbeddedVersion(), "sha256:"+strings.Repeat("0", 64))
+	df, err := image.DindDockerfile(image.EmbeddedVersion(), "sha256:"+strings.Repeat("0", 64))
 	if err != nil {
 		t.Fatal(err)
 	}
-	df = regexp.MustCompile(`(?m)^FROM .*$`).ReplaceAll(df, []byte("FROM "+base+" AS ghsr-base"))
-	ref := "ghsr-e2e/runner:current"
-	cmd := exec.Command(d.Bin, "build", "-q", "-t", ref, "-")
-	cmd.Stdin = bytes.NewReader(df)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("building the ghsr image: %v\n%s", err, out)
+	dockerImage := regexp.MustCompile(`(?m)^FROM (docker\.io/library/docker:\S+)`).FindSubmatch(df)
+	if dockerImage == nil {
+		t.Fatal("no docker image in the sidecar's Dockerfile")
 	}
-	return ref
+	base := "ghsr-e2e/actions-runner:standin"
+	if out, err := exec.Command(d.Bin, "build", "-q", "-t", base, "--build-arg", "DOCKER_IMAGE="+string(dockerImage[1]), "testdata/standin").CombinedOutput(); err != nil {
+		t.Fatalf("building stand-in base: %v\n%s", err, out)
+	}
+	build := func(ref string, dockerfile []byte) {
+		dockerfile = regexp.MustCompile(`(?m)^FROM ghcr\.io.*$`).ReplaceAll(dockerfile, []byte("FROM "+base+" AS ghsr-base"))
+		cmd := exec.Command(d.Bin, "build", "-q", "-t", ref, "-")
+		cmd.Stdin = bytes.NewReader(dockerfile)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("building %s: %v\n%s", ref, err, out)
+		}
+	}
+	imgs := e2eImages{d: d, ref: "ghsr-e2e/runner:current", dind: "ghsr-e2e/runner:current-dind"}
+	runner, err := image.Dockerfile(image.EmbeddedVersion(), "sha256:"+strings.Repeat("0", 64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	build(imgs.ref, runner)
+	if dind {
+		build(imgs.dind, df)
+	}
+	return imgs
 }
 
 func TestE2E(t *testing.T) {
@@ -74,7 +94,7 @@ func TestE2E(t *testing.T) {
 	if _, err := d.Info(context.Background()); err != nil {
 		t.Skipf("no Docker: %v", err)
 	}
-	ref := buildE2EImage(t, d)
+	imgs := buildE2EImages(t, d, false)
 
 	c, err := config.Parse([]byte(`
 auth: {token: {env: X}}
@@ -92,7 +112,7 @@ runners: [{name: e2e, repository: octo/e2e, count: 2, labels: [e2e], resources: 
 		Config:    c,
 		GitHubFor: func(config.Runner) GitHub { return gh },
 		Docker:    d,
-		Images:    e2eImages{d: d, ref: ref},
+		Images:    imgs,
 		Firewall:  &firewall.Netns{Docker: d, Policy: firewall.Policy{AllowDNS: c.Network.AllowDNS}},
 		Arch:      "x64",
 		Owner:     "e2e",
@@ -128,7 +148,8 @@ runners: [{name: e2e, repository: octo/e2e, count: 2, labels: [e2e], resources: 
 		"fake-runner: jit-env=unset trap=1",
 		"fake-runner: CapEff: 0000000000000000",
 		"fake-runner: NoNewPrivs: 1",
-		"fake-runner: sudo absent",
+		"fake-runner: sudo says: sudo: not available, ghsr jobs run without root",
+		"fake-runner: setuid sudo: 0",
 	} {
 		if !strings.Contains(log, want) {
 			t.Errorf("job output lacks %q", want)
@@ -209,6 +230,139 @@ runners: [{name: e2e, repository: octo/e2e, count: 2, labels: [e2e], resources: 
 	}
 	if cs, _ := d.ListManaged(context.Background()); len(cs) != 0 {
 		t.Errorf("containers left behind: %+v", cs)
+	}
+}
+
+// TestE2EDocker runs jobs that use Docker, and try to get out through it,
+// in a docker: dind pool. With the firewall off the same probe has to reach
+// the host, which proves "blocked" means the firewall and not a dead network.
+func TestE2EDocker(t *testing.T) {
+	d := docker.New()
+	if _, err := d.Info(context.Background()); err != nil {
+		t.Skipf("no Docker: %v", err)
+	}
+	imgs := buildE2EImages(t, d, true)
+
+	dangling := func() int {
+		out, _ := exec.Command(d.Bin, "volume", "ls", "-q", "--filter", "dangling=true").Output()
+		return len(strings.Fields(string(out)))
+	}
+	before := dangling()
+	t.Cleanup(func() { // runs after the parallel subtests
+		if n := dangling() - before; n > 0 {
+			t.Errorf("%d volume(s) left behind", n)
+		}
+	})
+
+	// Something on this host for jobs to (not) reach.
+	l, err := net.Listen("tcp4", "0.0.0.0:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			c.Close()
+		}
+	}()
+	port := l.Addr().(*net.TCPAddr).Port
+
+	for name, firewalled := range map[string]bool{"firewall": true, "no-firewall": false} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			pool := "dind-" + name
+			c, err := config.Parse([]byte(fmt.Sprintf(`
+auth: {token: {env: X}}
+image: {auto_update: off}
+network: {firewall: %v}
+runners: [{name: %s, repository: octo/e2e, count: 2, labels: [e2e], docker: dind, resources: {memory: 2g, cpus: 1}}]
+`, firewalled, pool)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			out := &strings.Builder{}
+			jobOut := &syncWriter{w: out}
+			s := &Supervisor{
+				Config:    c,
+				GitHubFor: func(config.Runner) GitHub { return &fakeGitHub{jitPrefix: fmt.Sprintf("dockerjob-%d-", port)} },
+				Docker:    d,
+				Images:    imgs,
+				Arch:      "x64",
+				Owner:     "e2e-" + pool,
+				Log:       slog.New(slog.NewTextHandler(io.MultiWriter(os.Stderr, jobOut), nil)),
+				JobOutput: jobOut,
+				Backoff:   time.Second,
+			}
+			if firewalled {
+				s.Firewall = &firewall.Netns{Docker: d}
+			}
+			t.Cleanup(func() { _ = d.RemoveNetwork(context.Background(), NetworkName(pool)) })
+
+			// Two slots at once, and at least one second job in a slot.
+			jobs := func() int { return strings.Count(syncString(s, out), "fake-runner: job done") }
+			if err := runUntilT(t, s, 5*time.Minute, func() bool { return jobs() >= 3 || strings.Contains(syncString(s, out), "runner failed") }); err != nil {
+				t.Fatal(err)
+			}
+			if jobs() < 3 {
+				t.Fatal("a runner failed")
+			}
+			log := syncString(s, out)
+			t.Logf("job output:\n%s", log)
+			want := []string{
+				"images=0 containers=0 volumes=0", "work-files=0", "rootless=1",
+				"build ok uid=0", "service says hello",
+				"externals=node", "socket mounted",
+				"container file owner=1001", "container file removable",
+				"core_pattern denied", "mknod denied",
+				"bridge dns ok", "build dns ok",
+			}
+			host := map[bool]string{true: "blocked", false: "open"}[firewalled]
+			for _, from := range []string{"build", "bridge", "hostnet", "allcaps", "escaped", "job"} {
+				want = append(want, fmt.Sprintf("%s reach 172.", from))
+				if !regexp.MustCompile(from + ` reach 172\.\S+ ` + host).MatchString(log) {
+					t.Errorf("host from %s: want %s", from, host)
+				}
+				if firewalled {
+					for _, a := range []string{"169.254.169.254", "10.0.0.1", "192.168.1.1"} {
+						want = append(want, fmt.Sprintf("%s reach %s:80 blocked", from, a))
+					}
+				}
+				if from != "job" {
+					want = append(want, from+" job-localhost blocked")
+				}
+			}
+			for _, w := range want {
+				if !strings.Contains(log, "docker-job: "+w) {
+					t.Errorf("job output lacks %q", w)
+				}
+			}
+			// Every job, not just the first, starts with nothing.
+			if regexp.MustCompile(`images=[^0]|containers=[^0]|volumes=[^0]|work-files=[^0]`).MatchString(log) {
+				t.Error("a job saw another job's images, containers, volumes or files")
+			}
+			if strings.Contains(log, "job-localhost open") {
+				t.Error("a container reached the job's localhost")
+			}
+			if firewalled && regexp.MustCompile(`reach \S+ open`).MatchString(log) {
+				t.Error("a blocked address was reached")
+			}
+			// The job container is as confined as without Docker.
+			for _, w := range []string{"CapEff: 0000000000000000", "NoNewPrivs: 1", "uid=1001"} {
+				if !strings.Contains(log, "fake-runner: "+w) {
+					t.Errorf("job output lacks %q", w)
+				}
+			}
+			cs, _ := d.ListManaged(context.Background())
+			for _, c := range cs {
+				if c.Labels[docker.LabelRunner] == pool {
+					t.Errorf("container left behind: %+v", c)
+				}
+			}
+		})
 	}
 }
 

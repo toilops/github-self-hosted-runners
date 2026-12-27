@@ -221,6 +221,7 @@ func (a *app) images(c *config.Config) *image.Manager {
 		Releases: github.NewClient(publicAPI, nil),
 		Name:     c.Image.Name,
 		Extra:    c.Path(c.Image.Extra),
+		Dind:     c.UsesDind(),
 		MinAge:   c.Image.MinAgeDuration(),
 		Out:      a.errOut,
 	}

@@ -10,7 +10,8 @@ say "uid=$(id -u)"
 say "jit-env=${GHSR_JIT_CONFIG:-unset} trap=${RUNNER_MANUALLY_TRAP_SIG:-unset}"
 say "$(grep -E '^CapEff' /proc/self/status | tr -s '\t ' ' ')"
 say "$(grep -E '^NoNewPrivs' /proc/self/status | tr -s '\t ' ' ')"
-if command -v sudo >/dev/null; then say "sudo present"; else say "sudo absent"; fi
+say "sudo says: $(sudo id 2>&1)"
+say "setuid sudo: $(find / -xdev -name 'sudo*' -type f -perm /6000 2>/dev/null | wc -l)"
 if [ -e /home/runner/_work/previous-job ]; then say "LEAK from a previous job"; fi
 touch /home/runner/_work/previous-job
 gw=$(ip -4 route show default | awk '{print $3; exit}')
@@ -25,6 +26,7 @@ if [ ! -e /proc/sys/net/ipv6 ]; then say "ipv6 off (no kernel support)"
 elif [ "$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6)" = 1 ]; then say "ipv6 off (disabled)"
 else say "ipv6 ON"; fi
 case "$*" in
+  *dockerjob*) ./docker-job.sh "$*"; say "job done"; exit 0 ;;
   *sleep*) trap 'say "got SIGTERM"; exit 143' TERM; say "waiting for a job"; sleep 300 & wait; exit 0 ;;
   *slowjob*) trap 'say "got SIGTERM"; exit 143' TERM; say "working"; sleep 15 & wait ;;
 esac

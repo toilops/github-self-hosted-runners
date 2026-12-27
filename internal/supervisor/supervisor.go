@@ -42,6 +42,7 @@ type Docker interface {
 	Run(ctx context.Context, s docker.RunSpec, out io.Writer) (docker.Result, error)
 	ListManaged(ctx context.Context) ([]docker.Container, error)
 	RemoveForce(ctx context.Context, name string)
+	StartSidecar(ctx context.Context, s docker.SidecarSpec) (*docker.Sidecar, error)
 }
 
 // Firewall confines one job's network namespace.
@@ -53,6 +54,7 @@ type Firewall interface {
 type Images interface {
 	Current() string
 	Resolve(ctx context.Context) (string, error)
+	ResolveDind(ctx context.Context) (string, error)
 	CurrentVersion(ctx context.Context) (string, error)
 	Latest(ctx context.Context, current string) (image.Candidate, error)
 	Ensure(ctx context.Context, version string) (bool, error)
@@ -484,6 +486,15 @@ func (s *Supervisor) once(ctx, accept context.Context, p *pool, container string
 		defer cleanup()
 		jobNet = n
 	}
+	// Before registering: a runner that can't offer Docker takes no jobs.
+	var sidecar *docker.Sidecar
+	if p.runner.DockerDind() {
+		sidecar, jobNet, err = s.startSidecar(ctx, p, container+"-docker", jobNet)
+		if err != nil {
+			return fmt.Errorf("docker: dind: %w", err)
+		}
+		defer sidecar.Remove()
+	}
 
 	if accept.Err() != nil {
 		return nil
@@ -510,6 +521,10 @@ func (s *Supervisor) once(ctx, accept context.Context, p *pool, container string
 		PidsLimit:   res.PidsLimit,
 		Disk:        res.Disk,
 		MaxDuration: res.MaxJob(),
+	}
+	if sidecar != nil {
+		spec.Volumes = sidecar.Volumes
+		spec.DockerHost = docker.SidecarHost
 	}
 	var job JobLog
 	out := &prefixWriter{w: s.JobOutput, prefix: container + " | ", line: func(l string) {
@@ -573,6 +588,35 @@ func (s *Supervisor) once(ctx, accept context.Context, p *pool, container string
 	}
 	log.Info("job finished", attrs...)
 	return nil
+}
+
+// startSidecar starts one job's Docker daemon on jobNet and returns the
+// network the job must join. The two share a network namespace, so ports
+// that containers publish are on the job's localhost, as on GitHub-hosted
+// runners. With the firewall on that is the holder's namespace, whose rules
+// then apply to everything the daemon and its containers send.
+func (s *Supervisor) startSidecar(ctx context.Context, p *pool, name, jobNet string) (*docker.Sidecar, string, error) {
+	img, err := s.Images.ResolveDind(ctx)
+	if err != nil {
+		return nil, "", err
+	}
+	res := p.runner.Resources
+	sc, err := s.Docker.StartSidecar(ctx, docker.SidecarSpec{
+		Name:      name,
+		Image:     img,
+		Network:   jobNet,
+		Labels:    s.labels(p, "docker"),
+		CPUs:      res.CPUs,
+		Memory:    res.Memory,
+		PidsLimit: res.PidsLimit,
+	})
+	if err != nil {
+		return nil, "", err
+	}
+	if s.Firewall == nil {
+		jobNet = "container:" + name
+	}
+	return sc, jobNet, nil
 }
 
 // releaseIdle waits for a drain, then deletes the runner's registration and

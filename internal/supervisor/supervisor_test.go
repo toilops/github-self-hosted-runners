@@ -90,6 +90,23 @@ type fakeDocker struct {
 	managed []docker.Container
 	removed []string
 	finish  chan struct{} // when closed, waiting containers exit 0
+
+	sidecars     []docker.SidecarSpec
+	sidecarErr   error
+	sidecarsGone int
+}
+
+func (d *fakeDocker) StartSidecar(_ context.Context, s docker.SidecarSpec) (*docker.Sidecar, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.sidecarErr != nil {
+		return nil, d.sidecarErr
+	}
+	d.sidecars = append(d.sidecars, s)
+	return &docker.Sidecar{
+		Volumes: map[string]string{"vol": "/home/runner/_work"},
+		Remove:  func() { d.mu.Lock(); d.sidecarsGone++; d.mu.Unlock() },
+	}, nil
 }
 
 func (d *fakeDocker) EnsureNetwork(context.Context, string, string) (docker.Network, error) {
@@ -142,6 +159,10 @@ func (f *fakeImages) Resolve(context.Context) (string, error) {
 		return "", errors.New("runner image missing")
 	}
 	return "sha256:" + f.current, nil
+}
+func (f *fakeImages) ResolveDind(ctx context.Context) (string, error) {
+	id, err := f.Resolve(ctx)
+	return id + "-dind", err
 }
 func (f *fakeImages) CurrentVersion(context.Context) (string, error) {
 	f.mu.Lock()
@@ -316,6 +337,54 @@ func TestFirewallOffStillRuns(t *testing.T) {
 	}
 	if d.runs[0].Network != "ghsr-ui" {
 		t.Errorf("network %q", d.runs[0].Network)
+	}
+	if len(d.sidecars) != 0 || d.runs[0].Volumes != nil || d.runs[0].DockerHost != "" {
+		t.Error("Docker in a pool that didn't ask for it")
+	}
+}
+
+func TestDockerDind(t *testing.T) {
+	const pools = "runners: [{name: ui, repository: octo/ui, labels: [x], docker: dind, resources: {memory: 3g}}]"
+	for name, tc := range map[string]struct {
+		firewall Firewall
+		sidecar  string // network the sidecar joins
+		job      string
+	}{
+		"firewall":    {&fakeFirewall{}, "container:ghsr-ui-1-net", "container:ghsr-ui-1-net"},
+		"no firewall": {nil, "ghsr-ui", "container:ghsr-ui-1-docker"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			d := &fakeDocker{codes: []int{0}}
+			s, _ := newSupervisor(t, pools, &fakeGitHub{}, d)
+			s.Firewall = tc.firewall
+			if err := runUntil(t, s, func() bool { return d.nRuns() >= 2 }); err != nil {
+				t.Fatal(err)
+			}
+			if len(d.sidecars) != 2 || d.sidecarsGone != 2 {
+				t.Fatalf("%d sidecars for 2 jobs, %d removed", len(d.sidecars), d.sidecarsGone)
+			}
+			sc, job := d.sidecars[0], d.runs[0]
+			if sc.Name != "ghsr-ui-1-docker" || sc.Image != "sha256:2.339.0-dind" || sc.Network != tc.sidecar || sc.Memory != "3g" || sc.Labels[docker.LabelRole] != "docker" || sc.Labels[docker.LabelOwner] != "me" {
+				t.Errorf("sidecar %+v", sc)
+			}
+			if job.Network != tc.job || job.Volumes["vol"] != "/home/runner/_work" || job.DockerHost != docker.SidecarHost || job.Env["DOCKER_HOST"] != "" {
+				t.Errorf("job %+v", job)
+			}
+		})
+	}
+}
+
+func TestNoDockerNoRegistration(t *testing.T) {
+	gh := &fakeGitHub{}
+	d := &fakeDocker{sidecarErr: errors.New("no user namespaces")}
+	s, _ := newSupervisor(t, "runners: [{name: ui, repository: octo/ui, labels: [x], docker: dind}]", gh, d)
+	p := &pool{runner: s.Config.Runners[0], gh: gh, name: "ghsr-ui"}
+	fw := s.Firewall.(*fakeFirewall)
+	if err := s.once(context.Background(), context.Background(), p, "ghsr-ui-1", s.Log); err == nil || !strings.Contains(err.Error(), "no user namespaces") {
+		t.Fatalf("err = %v", err)
+	}
+	if len(gh.requests) != 0 || len(d.runs) != 0 || fw.cleaned != 1 {
+		t.Errorf("%d registrations, %d jobs, %d holders cleaned", len(gh.requests), len(d.runs), fw.cleaned)
 	}
 }
 

@@ -79,6 +79,7 @@ type Manager struct {
 	Releases Releases
 	Name     string        // local repository, e.g. localhost/ghsr-runner
 	Extra    string        // optional user Dockerfile (absolute path)
+	Dind     bool          // also build the Docker sidecar (a pool has docker: dind)
 	MinAge   time.Duration // a release must be this old before auto-update adopts it
 	Out      io.Writer
 	Now      func() time.Time
@@ -118,15 +119,19 @@ func (m *Manager) CurrentVersion(ctx context.Context) (string, error) {
 // didn't build. Jobs run by this ID with --pull=never, so a missing or
 // replaced tag can never make Docker fetch an image from a registry.
 func (m *Manager) Resolve(ctx context.Context) (string, error) {
-	id, labels, ok, err := m.Docker.ImageInspect(ctx, m.Current())
+	return m.resolve(ctx, m.Current())
+}
+
+func (m *Manager) resolve(ctx context.Context, ref string) (string, error) {
+	id, labels, ok, err := m.Docker.ImageInspect(ctx, ref)
 	if err != nil {
 		return "", err
 	}
 	if !ok {
-		return "", fmt.Errorf("runner image %s is missing; run ghsr image build", m.Current())
+		return "", fmt.Errorf("runner image %s is missing; run ghsr image build", ref)
 	}
 	if labels[LabelManaged] != "true" {
-		return "", fmt.Errorf("%s was not built by ghsr; refusing to run jobs in it (run ghsr image build)", m.Current())
+		return "", fmt.Errorf("%s was not built by ghsr; refusing to run jobs in it (run ghsr image build)", ref)
 	}
 	return id, nil
 }
@@ -153,6 +158,9 @@ func (m *Manager) Stale(ctx context.Context, version string) (string, error) {
 	}
 	if labels[LabelExtraHash] != extra {
 		return "the extra Dockerfile changed", nil
+	}
+	if m.Dind {
+		return m.staleDind(ctx, version)
 	}
 	return "", nil
 }
@@ -207,6 +215,12 @@ func (m *Manager) Build(ctx context.Context, version string) error {
 		return err
 	}
 	fmt.Fprintf(m.Out, "built %s from %s:%s@%s\n", final, BaseRepository, version, digest)
+	if m.Dind {
+		// Before :current moves, so a failure keeps the pair that works.
+		if err := m.buildDind(ctx, version, digest); err != nil {
+			return err
+		}
+	}
 	return m.Docker.Tag(ctx, final, m.Current())
 }
 
@@ -299,6 +313,10 @@ func (m *Manager) Prune(ctx context.Context) ([]string, error) {
 	if cur != "" {
 		keep[m.Name+":"+cur] = true
 	}
+	if m.Dind {
+		keep[m.CurrentDind()] = true
+		keep[m.Name+":"+cur+dindSuffix] = true
+	}
 	var removed []string
 	for _, ref := range refs {
 		if keep[ref] || !strings.HasPrefix(ref, m.Name+":") || strings.HasSuffix(ref, ":<none>") {
@@ -321,8 +339,8 @@ func Dockerfile(version, digest string) ([]byte, error) {
 	return fromRE.ReplaceAllLiteral(embedded, []byte(from)), nil
 }
 
-// Combine appends a user's extra Dockerfile to the embedded one as further
-// stages. Instructions before the extra file's first FROM (its global
+// Combine appends another Dockerfile (a user's extra one, or the Docker
+// sidecar's) to the embedded one as further stages. Instructions before the extra file's first FROM (its global
 // ARGs) move to the top, where Docker requires global ARGs to be, and
 // GHSR_BASE defaults to the embedded stage.
 func Combine(base, extra []byte) []byte {
@@ -352,7 +370,7 @@ func Combine(base, extra []byte) []byte {
 	out.Write(head.Bytes())
 	out.WriteString("\n")
 	out.Write(base)
-	out.WriteString("\n# ---- image.extra ----\n")
+	out.WriteString("\n# ---- on top of ghsr-base ----\n")
 	out.Write(rest.Bytes())
 	return out.Bytes()
 }
