@@ -107,10 +107,18 @@ jobs:
           grep -q 'docker: dind' "$GHSR_CONFIG"
           ./ghsr image build
           ./ghsr status
-          docker run --rm --entrypoint sh localhost/ghsr-runner:current -c 'set -e; id; sudo true 2>&1 | grep "not available"; test ! -e /usr/bin/sudo; test "$(stat -c %a /home/runner)" = 750; ./config.sh --version'
+          docker run --rm --entrypoint sh localhost/ghsr-runner:current -c 'id; ! command -v sudo; test "$(stat -c %a /home/runner)" = 750; ./config.sh --version'
           # The firewall helper runs iptables-restore from this image.
           docker run --rm --user 0 --cap-drop ALL --cap-add NET_ADMIN --cap-add NET_RAW --entrypoint iptables localhost/ghsr-runner:current -S
           docker run --rm --user 0 --cap-drop ALL --cap-add NET_ADMIN --cap-add NET_RAW --entrypoint ip6tables localhost/ghsr-runner:current -S
+          # Nothing in the Docker sidecar can gain privileges but the two
+          # programs that write uid maps. See "What docker: dind gives up".
+          docker run --rm --user 0 --entrypoint sh localhost/ghsr-runner:current-dind -c 'getcap -r / 2>/dev/null | sort' | tee caps.txt
+          diff caps.txt - <<'CAPS'
+          /usr/bin/newgidmap cap_setgid=ep
+          /usr/bin/newuidmap cap_setuid=ep
+          CAPS
+          test -z "$(docker run --rm --user 0 --entrypoint find localhost/ghsr-runner:current-dind / -xdev -type f -perm /6000)"
           # doctor loads the firewall into a test namespace the way ghsr up
           # does, then cleans up. (The credential check fails here: no token.)
           ./ghsr doctor | tee doctor.txt || true

@@ -10,8 +10,7 @@ say "uid=$(id -u)"
 say "jit-env=${GHSR_JIT_CONFIG:-unset} trap=${RUNNER_MANUALLY_TRAP_SIG:-unset}"
 say "$(grep -E '^CapEff' /proc/self/status | tr -s '\t ' ' ')"
 say "$(grep -E '^NoNewPrivs' /proc/self/status | tr -s '\t ' ' ')"
-say "sudo says: $(sudo id 2>&1)"
-say "setuid sudo: $(find / -xdev -name 'sudo*' -type f -perm /6000 2>/dev/null | wc -l)"
+if command -v sudo >/dev/null; then say "sudo present"; else say "sudo absent"; fi
 if [ -e /home/runner/_work/previous-job ]; then say "LEAK from a previous job"; fi
 touch /home/runner/_work/previous-job
 gw=$(ip -4 route show default | awk '{print $3; exit}')

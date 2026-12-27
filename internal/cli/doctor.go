@@ -328,7 +328,7 @@ func (a *app) doctorDind(ctx context.Context, c *config.Config, r *report) {
 		return
 	}
 	const topic = "docker jobs"
-	img, err := a.images(c).ResolveDind(ctx)
+	_, img, err := a.images(c).ResolveDind(ctx)
 	if err != nil {
 		r.warn(topic, "the Docker sidecar image isn't built yet", "ghsr up builds it on start, or run: ghsr image build")
 		return
@@ -351,7 +351,14 @@ func (a *app) doctorDind(ctx context.Context, c *config.Config, r *report) {
 		r.fail(topic, err.Error(), "pools with docker: dind won't take jobs until this works")
 		return
 	}
-	sc.Remove()
+	if err := sc.Remove(); err != nil {
+		r.warn(topic, err.Error(), "")
+		return
+	}
+	if info, err := a.docker.Info(ctx); err == nil && info.CgroupVersion == "1" {
+		r.warn(topic, "a job's own rootless Docker daemon starts, but this host uses cgroup v1", "GitHub's runner refuses services: and container: jobs there; docker build works. Move the host to cgroup v2")
+		return
+	}
 	r.ok(topic, "a job's own rootless Docker daemon starts")
 }
 

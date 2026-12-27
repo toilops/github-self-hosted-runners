@@ -52,8 +52,13 @@ until [ -w /dev/net/tun ]; do
   [ "$i" -le 100 ] || { echo "ghsr-dockerd: /dev/net/tun is not usable" >&2; exit 1; }
   sleep 0.1
 done
+# timeout: the end of the line if ghsr dies and leaves this behind; 0 is none.
 # --disable-host-loopback: containers can't reach the job's localhost.
-exec rootlesskit --net=slirp4netns --mtu=1500 --disable-host-loopback \
+# slirp4netns handles raw packets from containers outside their user
+# namespace, so it has to run in its own sandbox: true, not auto.
+exec timeout --kill-after=30 "${GHSR_MAX_SECONDS:-0}" \
+  rootlesskit --net=slirp4netns --mtu=1500 --disable-host-loopback \
+  --slirp4netns-sandbox=true --slirp4netns-seccomp=true \
   --port-driver=builtin --copy-up=/etc --copy-up=/run \
   dockerd --host=unix:///home/runner/.ghsr-docker/docker.sock
 SCRIPT

@@ -13,7 +13,7 @@
         "io_uring_enter", "io_uring_register", "io_uring_setup",
         "kexec_file_load", "kexec_load", "keyctl", "lookup_dcookie",
         "open_by_handle_at", "perf_event_open", "quotactl", "quotactl_fd",
-        "reboot", "request_key", "settimeofday", "swapoff", "swapon",
+        "reboot", "request_key", "settimeofday", "socketcall", "swapoff", "swapon",
         "syslog", "userfaultfd", "vhangup"
       ],
       "action": "SCMP_ACT_ERRNO",

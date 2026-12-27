@@ -36,9 +36,15 @@ type e2eImages struct {
 	dind string
 }
 
-func (i e2eImages) Current() string                                 { return i.ref }
-func (i e2eImages) Resolve(ctx context.Context) (string, error)     { return i.resolve(ctx, i.ref) }
-func (i e2eImages) ResolveDind(ctx context.Context) (string, error) { return i.resolve(ctx, i.dind) }
+func (i e2eImages) Current() string                             { return i.ref }
+func (i e2eImages) Resolve(ctx context.Context) (string, error) { return i.resolve(ctx, i.ref) }
+func (i e2eImages) ResolveDind(ctx context.Context) (runner, sidecar string, err error) {
+	runner, err = i.resolve(ctx, i.ref)
+	if err == nil {
+		sidecar, err = i.resolve(ctx, i.dind)
+	}
+	return runner, sidecar, err
+}
 func (i e2eImages) resolve(ctx context.Context, ref string) (string, error) {
 	id, _, ok, err := i.d.ImageInspect(ctx, ref)
 	if err == nil && !ok {
@@ -148,8 +154,7 @@ runners: [{name: e2e, repository: octo/e2e, count: 2, labels: [e2e], resources: 
 		"fake-runner: jit-env=unset trap=1",
 		"fake-runner: CapEff: 0000000000000000",
 		"fake-runner: NoNewPrivs: 1",
-		"fake-runner: sudo says: sudo: not available, ghsr jobs run without root",
-		"fake-runner: setuid sudo: 0",
+		"fake-runner: sudo absent",
 	} {
 		if !strings.Contains(log, want) {
 			t.Errorf("job output lacks %q", want)
@@ -318,6 +323,7 @@ runners: [{name: %s, repository: octo/e2e, count: 2, labels: [e2e], docker: dind
 				"externals=node", "socket mounted",
 				"container file owner=1001", "container file removable",
 				"core_pattern denied", "mknod denied",
+				"AF_ALG errno 97", "AF_VSOCK errno 97", "AF_XDP errno 97",
 				"bridge dns ok", "build dns ok",
 			}
 			host := map[bool]string{true: "blocked", false: "open"}[firewalled]
@@ -363,6 +369,57 @@ runners: [{name: %s, repository: octo/e2e, count: 2, labels: [e2e], docker: dind
 				}
 			}
 		})
+	}
+}
+
+// TestE2EDockerDaemonDies kills the Docker daemon under a waiting runner.
+func TestE2EDockerDaemonDies(t *testing.T) {
+	d := docker.New()
+	if _, err := d.Info(context.Background()); err != nil {
+		t.Skipf("no Docker: %v", err)
+	}
+	c, err := config.Parse([]byte(`
+auth: {token: {env: X}}
+image: {auto_update: off}
+runners: [{name: dind-dies, repository: octo/e2e, labels: [e2e], docker: dind, resources: {memory: 1g, cpus: 1}}]
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gh := &fakeGitHub{jitPrefix: "sleep-"}
+	out := &strings.Builder{}
+	jobOut := &syncWriter{w: out}
+	s := &Supervisor{
+		Config:    c,
+		GitHubFor: func(config.Runner) GitHub { return gh },
+		Docker:    d,
+		Images:    buildE2EImages(t, d, true),
+		Firewall:  &firewall.Netns{Docker: d},
+		Arch:      "x64",
+		Owner:     "e2e-dies",
+		Log:       slog.New(slog.NewTextHandler(io.MultiWriter(os.Stderr, jobOut), nil)),
+		JobOutput: jobOut,
+		Backoff:   time.Second,
+	}
+	t.Cleanup(func() { _ = d.RemoveNetwork(context.Background(), NetworkName("dind-dies")) })
+	waiting := func() int { return strings.Count(syncString(s, out), "fake-runner: waiting for a job") }
+	killed := false
+	if err := runUntilT(t, s, 2*time.Minute, func() bool {
+		if !killed && waiting() == 1 {
+			killed = true
+			if out, err := exec.Command(d.Bin, "kill", "ghsr-dind-dies-1-docker").CombinedOutput(); err != nil {
+				t.Errorf("docker kill: %v %s", err, out)
+			}
+		}
+		return waiting() == 2 // a new runner with a new daemon
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if log := syncString(s, out); !strings.Contains(log, "the job's Docker daemon stopped: exited with status 137") {
+		t.Errorf("no reason logged:\n%s", log)
+	}
+	if len(gh.deleted) != 2 {
+		t.Errorf("deregistered %v, want both runners", gh.deleted)
 	}
 }
 

@@ -55,6 +55,10 @@ runs the same check. Rootless Docker needs user namespaces on the host:
   profile (`/etc/apparmor.d/rootlesskit`) covers; check that it is there and
   loaded.
 - `/dev/net/tun` must exist: `sudo modprobe tun`.
+- The host's own Docker must be a regular one, not rootless and without
+  `userns-remap`.
+- 5 GB must be free where Docker keeps its data. `docker system df` shows
+  what uses it.
 
 **DNS fails inside jobs.** If this host resolves names through a LAN
 resolver (a router, Pi-hole), add it to `network.allow_dns`; the firewall

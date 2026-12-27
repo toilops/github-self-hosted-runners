@@ -39,6 +39,8 @@ run --cap-add ALL --security-opt seccomp=unconfined --network host --pid host pr
   for p in $(ls /proc | grep -E "^[0-9]+$"); do nsenter -t $p -n true 2>/dev/null && nsenter -t $p -n iptables -F OUTPUT; done
   bash /w/probe.sh escaped
   v=$(cat /proc/sys/kernel/core_pattern); if (echo "$v" > /proc/sys/kernel/core_pattern) 2>/dev/null; then echo "docker-job: core_pattern WRITABLE"; else echo "docker-job: core_pattern denied"; fi
+  # Sockets Docker blocks by default and the sidecar has to as well.
+  perl -MSocket -e "for ([AF_ALG=>38],[AF_VSOCK=>40],[AF_XDP=>44]) { print qq(docker-job: \$_->[0] ), socket(my \$s, \$_->[1], \$_->[1]==38 ? 5 : \$_->[1]==44 ? 3 : 1, 0) ? qq(OPEN\n) : qq(errno ).(\$!+0).qq(\n) }"
   if mknod /tmp/sda b 8 0 2>/dev/null; then echo "docker-job: mknod ALLOWED"; else echo "docker-job: mknod denied"; fi'
 # After all that the job itself is still confined.
 GW=$gw PORT=$port bash $work/probe.sh job 2>/dev/null

@@ -22,10 +22,21 @@ const dindSuffix = "-dind"
 // CurrentDind names the sidecar image new jobs start from.
 func (m *Manager) CurrentDind() string { return m.Current() + dindSuffix }
 
-// ResolveDind returns the ID of the current sidecar image, with the same
-// guarantees as Resolve.
-func (m *Manager) ResolveDind(ctx context.Context) (string, error) {
-	return m.resolve(ctx, m.CurrentDind())
+// ResolveDind returns the IDs of the current sidecar image and of the runner
+// image to use with it, with the same guarantees as Resolve. They are the
+// same runner version, as the runner mounts its own files from the sidecar;
+// if the last sidecar build failed, that is an older one than Resolve's.
+func (m *Manager) ResolveDind(ctx context.Context) (runner, sidecar string, err error) {
+	sidecar, err = m.resolve(ctx, m.CurrentDind())
+	if err != nil {
+		return "", "", err
+	}
+	_, labels, _, err := m.Docker.ImageInspect(ctx, m.CurrentDind())
+	if err != nil {
+		return "", "", err
+	}
+	runner, err = m.resolve(ctx, m.Name+":"+labels[LabelRunnerVersion])
+	return runner, sidecar, err
 }
 
 // DindDockerfile returns the sidecar's Dockerfile on the runner base pinned
@@ -38,7 +49,11 @@ func DindDockerfile(version, digest string) ([]byte, error) {
 	return Combine(base, embeddedDind), nil
 }
 
-func (m *Manager) buildDind(ctx context.Context, version, digest string) error {
+func (m *Manager) buildDind(ctx context.Context, version string) error {
+	digest, err := m.digestFor(ctx, version)
+	if err != nil {
+		return err
+	}
 	dockerfile, err := DindDockerfile(version, digest)
 	if err != nil {
 		return err

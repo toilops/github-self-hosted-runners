@@ -39,15 +39,46 @@ jobs:
 Next to each job ghsr starts a second container with a **rootless Docker
 daemon**. It isn't `--privileged`, and the host's Docker socket isn't
 mounted anywhere. The two share the job's workspace and its network, so
-bind mounts of the workspace and published ports work as they do on
-GitHub-hosted runners, and the egress firewall covers everything the daemon
-runs. The daemon is deleted with the job, along with its images, build cache
+bind mounts of the workspace work, published ports are on the job's
+`localhost`, and the egress firewall covers everything the daemon runs. Some
+things differ from GitHub-hosted runners; see [What to know](#what-to-know). The daemon is deleted with the job, along with its images, build cache
 and volumes.
 
+If the daemon stops while a runner waits or works, for example because it
+ran out of memory, ghsr logs why, stops that runner and starts a new pair.
+
 ghsr builds the daemon's image locally, like the runner image, from Docker's
-release pinned in ghsr. A new ghsr release brings a newer Docker.
+release pinned in ghsr. **Docker and runc are updated only by a new ghsr
+release**, and the Ubuntu packages next to them only when the image is
+rebuilt, so keep ghsr current and run `ghsr image build` now and then.
+
+## What the host needs
+
+- **A regular Docker daemon.** It can't run inside rootless Docker or one
+  with `userns-remap`, though the rest of ghsr can.
+- **cgroup v2**, which current distributions use. On cgroup v1 GitHub's
+  runner refuses `services:` and `container:` jobs; `docker build` works.
+- **User namespaces and `/dev/net/tun`.** See
+  [Troubleshooting](troubleshooting.md#common-problems) if one is missing.
+- **Disk space, ideally on a file system of its own.** Nothing limits what a
+  job stores: one runaway build can fill the disk that holds Docker's data
+  (`/var/lib/docker`) and stop every pool on the machine. Putting that
+  directory on a separate file system protects the rest of the host. ghsr
+  doesn't start a job with less than 5 GB free there.
+
+`ghsr doctor` checks these by starting a daemon.
 
 ## What to know
+
+- **Leave out `docker run --user`.** With `-u $(id -u)` a container can't
+  write to the workspace, because its uid 1001 is a different user outside
+  it. It isn't needed either: files that root writes in a container belong to
+  the job's own user.
+- **Containers can't reach the job's `localhost`**, not with
+  `--network host` or `host.docker.internal` either. To test an app from a
+  container (Cypress, Playwright, k6, ZAP), run the app in a container too,
+  on the same Docker network. The other way round works: the job reaches
+  published ports on `localhost`.
 
 - **Every job starts with an empty image cache**, so images are pulled each
   time. Log in to Docker Hub in the workflow if you hit its pull limits. To
@@ -65,12 +96,13 @@ release pinned in ghsr. A new ghsr release brings a newer Docker.
   pool with `count: 2` and `memory: 4g` can use 16 GB. Limits on single
   containers (`docker run --memory`) may be ignored.
 - **`resources.disk` can't be combined with it.** Images and the workspace
-  live in Docker volumes, which that limit doesn't cover, so leave the host
-  room to spare.
-- **Starting takes a few seconds**, before the runner registers, so a job
-  doesn't wait for it.
+  live in Docker volumes, which that limit doesn't cover.
+- **Each daemon takes a few seconds to start.** A waiting runner already has
+  one, but when jobs are queued, the next one waits for the last daemon to
+  be removed and a new one to start.
+- **`container:` jobs don't see tools from `image.extra`**, including those
+  baked into the tool cache. They get what is in their own image.
 - `docker compose` isn't in the runner image. Add it with
   [`image.extra`](image.md#adding-tools-to-the-image) if you need it.
-- The host needs user namespaces and `/dev/net/tun`. `ghsr doctor` starts a
-  daemon to check; see [Troubleshooting](troubleshooting.md#common-problems)
-  if it can't.
+- 32-bit x86 programs that open sockets the old way (`socketcall`) have no
+  network in containers.

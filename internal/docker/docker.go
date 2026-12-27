@@ -72,6 +72,15 @@ type Info struct {
 	OSType          string `json:"OSType"`
 	Architecture    string `json:"Architecture"`
 	SecurityOptions []string
+	CgroupVersion   string
+}
+
+// UserNamespaced reports whether the daemon itself runs containers in a user
+// namespace (rootless Docker, or userns-remap).
+func (i Info) UserNamespaced() bool {
+	return slices.ContainsFunc(i.SecurityOptions, func(o string) bool {
+		return strings.HasPrefix(o, "name=rootless") || strings.HasPrefix(o, "name=userns")
+	})
 }
 
 // RunnerArch maps the daemon architecture to the runner's label (x64, arm64).

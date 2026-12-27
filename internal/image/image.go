@@ -159,9 +159,6 @@ func (m *Manager) Stale(ctx context.Context, version string) (string, error) {
 	if labels[LabelExtraHash] != extra {
 		return "the extra Dockerfile changed", nil
 	}
-	if m.Dind {
-		return m.staleDind(ctx, version)
-	}
 	return "", nil
 }
 
@@ -169,18 +166,51 @@ func (m *Manager) Stale(ctx context.Context, version string) (string, error) {
 // it built.
 func (m *Manager) Ensure(ctx context.Context, version string) (bool, error) {
 	why, err := m.Stale(ctx, version)
-	if err != nil || why == "" {
+	if err != nil {
 		return false, err
 	}
-	fmt.Fprintf(m.Out, "building runner image %s (%s)\n", version, why)
-	return true, m.Build(ctx, version)
+	built := false
+	if why != "" {
+		fmt.Fprintf(m.Out, "building runner image %s (%s)\n", version, why)
+		if err := m.buildRunner(ctx, version); err != nil {
+			return false, err
+		}
+		built = true
+	}
+	if m.Dind {
+		why, err := m.staleDind(ctx, version)
+		if err != nil {
+			return built, err
+		}
+		if why != "" {
+			fmt.Fprintf(m.Out, "building Docker sidecar image %s (%s)\n", version, why)
+			if err := m.buildDind(ctx, version); err != nil {
+				return built, err
+			}
+			built = true
+		}
+	}
+	return built, nil
 }
 
-// Build builds the image for a runner version and points :current at it.
+// Build builds the images for a runner version: the runner's and, if a pool
+// needs it, the Docker sidecar's. A failure of the second leaves the first
+// in place, so it doesn't hold back pools that don't use Docker.
+func (m *Manager) Build(ctx context.Context, version string) error {
+	if err := m.buildRunner(ctx, version); err != nil {
+		return err
+	}
+	if m.Dind {
+		return m.buildDind(ctx, version)
+	}
+	return nil
+}
+
+// buildRunner builds the image for a runner version and points :current at it.
 // The embedded Dockerfile and the user's extra Dockerfile are built as one
 // multi-stage build, so the extra layers can only sit on the stage built
 // here, never on an image of the same name from a registry.
-func (m *Manager) Build(ctx context.Context, version string) error {
+func (m *Manager) buildRunner(ctx context.Context, version string) error {
 	digest, err := m.digestFor(ctx, version)
 	if err != nil {
 		return err
@@ -215,12 +245,6 @@ func (m *Manager) Build(ctx context.Context, version string) error {
 		return err
 	}
 	fmt.Fprintf(m.Out, "built %s from %s:%s@%s\n", final, BaseRepository, version, digest)
-	if m.Dind {
-		// Before :current moves, so a failure keeps the pair that works.
-		if err := m.buildDind(ctx, version, digest); err != nil {
-			return err
-		}
-	}
 	return m.Docker.Tag(ctx, final, m.Current())
 }
 
@@ -314,8 +338,15 @@ func (m *Manager) Prune(ctx context.Context) ([]string, error) {
 		keep[m.Name+":"+cur] = true
 	}
 	if m.Dind {
+		// The sidecar may be a version behind; it needs its own runner.
+		_, labels, _, err := m.Docker.ImageInspect(ctx, m.CurrentDind())
+		if err != nil {
+			return nil, err
+		}
+		v := labels[LabelRunnerVersion]
 		keep[m.CurrentDind()] = true
-		keep[m.Name+":"+cur+dindSuffix] = true
+		keep[m.Name+":"+v+dindSuffix] = true
+		keep[m.Name+":"+v] = true
 	}
 	var removed []string
 	for _, ref := range refs {
@@ -340,9 +371,9 @@ func Dockerfile(version, digest string) ([]byte, error) {
 }
 
 // Combine appends another Dockerfile (a user's extra one, or the Docker
-// sidecar's) to the embedded one as further stages. Instructions before the extra file's first FROM (its global
-// ARGs) move to the top, where Docker requires global ARGs to be, and
-// GHSR_BASE defaults to the embedded stage.
+// sidecar's) to the embedded one as further stages. Instructions before
+// its first FROM (its global ARGs) move to the top, where Docker requires
+// global ARGs to be, and GHSR_BASE defaults to the embedded stage.
 func Combine(base, extra []byte) []byte {
 	var head, rest bytes.Buffer
 	head.WriteString("ARG GHSR_BASE=" + baseStage + "\n")

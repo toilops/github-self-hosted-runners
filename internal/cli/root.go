@@ -484,6 +484,9 @@ running.`,
 					fmt.Fprintf(a.errOut, "  removing registration %d: %v\n", id, err)
 				}
 			}
+			if err := a.docker.RemoveVolumes(ctx, own); err != nil {
+				fmt.Fprintf(a.errOut, "%v\n", err)
+			}
 			for _, r := range c.Runners {
 				name := supervisor.NetworkName(r.Name)
 				if err := a.docker.RemoveNetwork(ctx, name); err != nil {

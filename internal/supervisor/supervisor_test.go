@@ -94,6 +94,8 @@ type fakeDocker struct {
 	sidecars     []docker.SidecarSpec
 	sidecarErr   error
 	sidecarsGone int
+	daemonDies   chan struct{} // closing it ends every sidecar
+	volumesOf    []string      // owners whose volumes were cleaned up
 }
 
 func (d *fakeDocker) StartSidecar(_ context.Context, s docker.SidecarSpec) (*docker.Sidecar, error) {
@@ -105,8 +107,21 @@ func (d *fakeDocker) StartSidecar(_ context.Context, s docker.SidecarSpec) (*doc
 	d.sidecars = append(d.sidecars, s)
 	return &docker.Sidecar{
 		Volumes: map[string]string{"vol": "/home/runner/_work"},
-		Remove:  func() { d.mu.Lock(); d.sidecarsGone++; d.mu.Unlock() },
+		Wait: func(ctx context.Context) error {
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-d.daemonDies:
+				return errors.New("out of memory")
+			}
+		},
+		Remove: func() error { d.mu.Lock(); d.sidecarsGone++; d.mu.Unlock(); return nil },
 	}, nil
+}
+
+func (d *fakeDocker) RemoveVolumes(_ context.Context, owner string) error {
+	d.volumesOf = append(d.volumesOf, owner)
+	return nil
 }
 
 func (d *fakeDocker) EnsureNetwork(context.Context, string, string) (docker.Network, error) {
@@ -160,9 +175,9 @@ func (f *fakeImages) Resolve(context.Context) (string, error) {
 	}
 	return "sha256:" + f.current, nil
 }
-func (f *fakeImages) ResolveDind(ctx context.Context) (string, error) {
+func (f *fakeImages) ResolveDind(ctx context.Context) (string, string, error) {
 	id, err := f.Resolve(ctx)
-	return id + "-dind", err
+	return id, id + "-dind", err
 }
 func (f *fakeImages) CurrentVersion(context.Context) (string, error) {
 	f.mu.Lock()
@@ -374,6 +389,32 @@ func TestDockerDind(t *testing.T) {
 	}
 }
 
+// A runner whose daemon dies while it waits for a job is stopped and
+// deregistered, whether or not the container exits cleanly.
+func TestDockerDaemonDies(t *testing.T) {
+	gh := &fakeGitHub{}
+	d := &fakeDocker{daemonDies: make(chan struct{})}
+	s, _ := newSupervisor(t, "runners: [{name: ui, repository: octo/ui, labels: [x], docker: dind}]", gh, d)
+	p := &pool{runner: s.Config.Runners[0], gh: gh, name: "ghsr-ui"}
+	done := make(chan error, 1)
+	go func() { done <- s.once(context.Background(), context.Background(), p, "ghsr-ui-1", s.Log) }()
+	for d.nRuns() == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	close(d.daemonDies)
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "Docker daemon stopped: out of memory") {
+			t.Errorf("err = %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the runner outlived its Docker daemon")
+	}
+	if len(gh.deleted) != 1 || d.sidecarsGone != 1 {
+		t.Errorf("deregistered %v, %d sidecars removed", gh.deleted, d.sidecarsGone)
+	}
+}
+
 func TestNoDockerNoRegistration(t *testing.T) {
 	gh := &fakeGitHub{}
 	d := &fakeDocker{sidecarErr: errors.New("no user namespaces")}
@@ -560,6 +601,24 @@ func TestStartupBuildFailureKeepsCurrentImage(t *testing.T) {
 	s.Version = "2.340.0"
 	if err := runUntil(t, s, func() bool { return d.nRuns() >= 1 }); err != nil {
 		t.Fatalf("should run on the current image: %v", err)
+	}
+
+	// The build is retried, with updates off and on.
+	for _, every := range []time.Duration{0, time.Hour} {
+		imgs := &fakeImages{current: "2.339.0", ensureErr: errors.New("apt mirror down")}
+		s.Images, s.UpdateEvery, s.RetryEvery = imgs, every, 5*time.Millisecond
+		start := d.nRuns()
+		err := runUntil(t, s, func() bool {
+			imgs.mu.Lock()
+			defer imgs.mu.Unlock()
+			if d.nRuns() > start {
+				imgs.ensureErr = nil
+			}
+			return imgs.current == "2.340.0"
+		})
+		if err != nil {
+			t.Fatalf("every %s: %v", every, err)
+		}
 	}
 	s.Images = &fakeImages{ensureErr: errors.New("apt mirror down")}
 	if err := s.Run(context.Background()); err == nil {
