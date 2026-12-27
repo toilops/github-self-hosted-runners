@@ -31,6 +31,8 @@ archives:
 checksum:
   name_template: "{{ .ProjectName }}_{{ .Version }}_SHA256SUMS"
   algorithm: sha256
+  extra_files:
+    - glob: ./install.sh
 
 # Keyless cosign signature over the checksums file: Sigstore issues a
 # short-lived certificate for the release workflow's GitHub OIDC identity and
@@ -50,6 +52,30 @@ signs:
 snapshot:
   version_template: "{{ incpatch .Version }}-next"
 
+# `brew install toilops/tap/ghsr`, on macOS and Linux. Without the
+# HOMEBREW_TAP_TOKEN secret the cask is only written to dist/, and "auto"
+# keeps pre-releases out of the tap. See RELEASING.md, "Homebrew tap".
+homebrew_casks:
+  - name: ghsr
+    repository:
+      owner: toilops
+      name: homebrew-tap
+      token: "{{ .Env.HOMEBREW_TAP_TOKEN }}"
+    skip_upload: '{{ if envOrDefault "HOMEBREW_TAP_TOKEN" "" }}auto{{ else }}true{{ end }}'
+    homepage: https://toilops.github.io/github-self-hosted-runners/
+    description: Hardened, ephemeral GitHub Actions runners in Docker
+    # The binary isn't notarized by Apple, so macOS would refuse to run it.
+    # Homebrew has checked its SHA-256 by now.
+    hooks:
+      post:
+        install_steps: |
+          on_macos do
+            run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{ .StagedPath }}/ghsr"]
+          end
+    caveats: |
+      After an upgrade, restart the background service on the new version with:
+        ghsr service install
+
 changelog:
   sort: asc
   use: github
@@ -64,5 +90,7 @@ changelog:
 release:
   draft: false
   prerelease: auto
+  extra_files:
+    - glob: ./install.sh
   footer: |
     Verify the download first: see RELEASING.md, "Verifying a release".

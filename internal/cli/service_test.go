@@ -3,6 +3,8 @@ package cli
 import (
 	"context"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -57,6 +59,9 @@ func newTestEnv(t *testing.T) *testEnv {
 	old := service.SystemUnitDir
 	service.SystemUnitDir = filepath.Join(dir, "systemd-system")
 	t.Cleanup(func() { service.SystemUnitDir = old })
+	oldState := rootStateDir
+	rootStateDir = filepath.Join(dir, "run-ghsr")
+	t.Cleanup(func() { rootStateDir = oldState })
 	bin := filepath.Join(dir, "bin", "ghsr")
 	os.MkdirAll(filepath.Dir(bin), 0o755)
 	os.WriteFile(bin, []byte("#!/bin/sh\n"), 0o755)
@@ -319,5 +324,125 @@ func TestLockHolder(t *testing.T) {
 	os.WriteFile(lp, []byte("999999999"), 0o600)
 	if _, held := lockHolder("x"); held {
 		t.Error("dead pid counted")
+	}
+}
+
+// A binary replaced at the same path leaves the unit unchanged and the old
+// process running: status and doctor say so, and install restarts it.
+func TestOutdatedServiceProcess(t *testing.T) {
+	oldVersion := Version
+	Version = "0.2.0"
+	t.Cleanup(func() { Version = oldVersion })
+	for _, tc := range []struct {
+		name, user, record string
+		want               string // "" means up to date
+	}{
+		{"older, own user", "a", "99 0.1.1\n", "still ghsr 0.1.1, not the installed 0.2.0"},
+		{"older, root", "root", "99 0.1.1\n", "still ghsr 0.1.1, not the installed 0.2.0"},
+		{"not recorded", "a", "", "from an older ghsr"},
+		{"record of another run", "a", "98 0.2.0\n", "from an older ghsr"},
+		{"same", "a", "99 0.2.0\n", ""},
+		{"same, go install", "a", "99 v0.2.0\n", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newTestEnv(t)
+			e.writeConfig(t, "auth: {token: {file: token}}")
+			state := userStateDir(filepath.Join(e.dir, "home-a"))
+			if tc.user == "root" {
+				e.as("root", 0)
+				state = rootStateDir
+			}
+			if err := e.run(t, "-c", e.cfg, "service", "install"); err != nil {
+				t.Fatal(err)
+			}
+			lp := filepath.Join(state, owner(e.cfg)+".lock")
+			os.MkdirAll(state, 0o700)
+			os.WriteFile(lp, []byte("99"), 0o600)
+			if tc.record != "" {
+				os.WriteFile(versionPath(lp), []byte(tc.record), 0o600)
+			}
+			e.rec.active = true
+
+			if err := e.run(t, "service", "status"); err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Contains(e.out.String(), "note:"); got != (tc.want != "") || !strings.Contains(e.out.String(), tc.want) {
+				t.Errorf("status, want %q:\n%s", tc.want, e.out)
+			}
+			var out strings.Builder
+			a := &app{out: &out, errOut: &out, host: e.host}
+			m, err := a.serviceManager(a.root(), serviceOpts{name: service.DefaultName}, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			a.doctorService(context.Background(), m, &report{out: &out})
+			if !strings.Contains(out.String(), tc.want) || strings.HasPrefix(out.String(), "!") != (tc.want != "") {
+				t.Errorf("doctor, want %q:\n%s", tc.want, &out)
+			}
+
+			restarted := func(args ...string) bool {
+				t.Helper()
+				e.rec.calls = nil
+				if err := e.run(t, append([]string{"-c", e.cfg, "service", "install"}, args...)...); err != nil {
+					t.Fatal(err)
+				}
+				return strings.Contains(strings.Join(e.rec.calls, "\n"), " restart ")
+			}
+			if restarted("--no-start") {
+				t.Error("--no-start restarted the service")
+			}
+			// --force: there is no GitHub to ask about running jobs.
+			if got := restarted("--force"); got != (tc.want != "") {
+				t.Errorf("install restarted: %v\n%s", got, e.out)
+			}
+		})
+	}
+}
+
+func TestLockRecordsVersion(t *testing.T) {
+	newTestEnv(t)
+	release, err := lock("x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	lp, _ := lockPath("x")
+	data, err := os.ReadFile(versionPath(lp))
+	if want := strconv.Itoa(os.Getpid()) + " " + version() + "\n"; err != nil || string(data) != want {
+		t.Errorf("version file %q, %v; want %q", data, err, want)
+	}
+}
+
+func TestDoctorRelease(t *testing.T) {
+	oldVersion := Version
+	t.Cleanup(func() { Version = oldVersion })
+	latest, asked := "v0.2.0", 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked++
+		if r.URL.Path != "/repos/"+ghsrRepo+"/releases/latest" || latest == "" {
+			http.Error(w, `{"message":"no"}`, http.StatusForbidden)
+			return
+		}
+		io.WriteString(w, `{"tag_name":"`+latest+`"}`)
+	}))
+	defer srv.Close()
+	for _, tc := range []struct{ version, latest, want string }{
+		{"0.1.1", "v0.2.0", "! ghsr"},
+		{"v0.9.0", "v0.10.0", "! ghsr"},
+		{"0.2.0", "v0.2.0", "✓ ghsr"},
+		{"0.3.0", "v0.2.0", "✓ ghsr"},
+		{"0.1.1", "", "· ghsr"},
+		{"dev", "v0.2.0", "· ghsr"},
+		{"v0.1.2-0.20261227200000-abcdefabcdef", "v0.2.0", "· ghsr"},
+	} {
+		Version, latest, asked = tc.version, tc.latest, 0
+		var out strings.Builder
+		(&app{releaseAPI: srv.URL}).doctorRelease(context.Background(), &report{out: &out})
+		if !strings.HasPrefix(out.String(), tc.want) {
+			t.Errorf("%s with latest %q:\n%s", tc.version, tc.latest, &out)
+		}
+		if compared := !strings.Contains(tc.version, "-") && tc.version != "dev"; compared != (asked > 0) {
+			t.Errorf("%s: asked GitHub %d times", tc.version, asked)
+		}
 	}
 }

@@ -7,13 +7,14 @@ ghsr doctor
 ```
 
 It checks everything ghsr depends on and says how to fix what isn't right:
-the config, the credential (and, for a GitHub App, that the App ID matches
+whether a newer ghsr is out (it asks api.github.com, without your
+credential), the config, the credential (and, for a GitHub App, that the App ID matches
 the key and this machine's clock is close to GitHub's, which App tokens
 need), each pool's permission and public-repository safety, how many of
 its runners GitHub sees online, Docker, whether the runner image is built
 and current, that the egress firewall loads (the same check `ghsr up` makes
 before it starts), and whether `ghsr up` is running in a terminal or as a
-service. It exits non-zero when something would stop jobs from running.
+service, and on which version. It exits non-zero when something would stop jobs from running.
 
 
 Run it as the account that runs ghsr (with `sudo` if the service runs as

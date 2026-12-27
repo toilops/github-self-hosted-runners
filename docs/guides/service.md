@@ -21,7 +21,7 @@ again until it is. On stop it gets two minutes to cancel running jobs and
 remove their registrations.
 
 ```sh
-ghsr service status            # installed? running? pid
+ghsr service status            # installed? running? pid, version
 ghsr logs -f                   # follow its output, job logs included
 ghsr service restart           # e.g. after editing the config
 ghsr service stop | start
@@ -29,12 +29,14 @@ ghsr service uninstall
 ```
 
 After upgrading or moving `ghsr` or the config, run `ghsr service install`
-again: it rewrites the unit and restarts the service only if the unit
-changed (`--restart` restarts anyway). A restart cancels running jobs, so
+again: it rewrites the unit and restarts the service if the unit changed or
+the running process is an older ghsr (`--restart` restarts anyway). A restart cancels running jobs, so
 `install` and `service restart` check GitHub first and refuse while any of
 this config's runners is busy; wait, or pass `--force`. `ghsr service
 status` and `ghsr doctor` read the installed unit and tell you when the
-binary it runs is gone or replaced, or its config is missing.
+binary it runs is gone, its config is missing, or the running process is
+older than the installed ghsr. Only the account the service runs as (and
+root) can see the running version, so use `sudo` for a root service.
 `ghsr service install --print` shows the unit without installing it.
 
 A config that reads its token from an environment variable

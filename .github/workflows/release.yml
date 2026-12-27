@@ -86,6 +86,8 @@ jobs:
         run: goreleaser release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Can only write to toilops/homebrew-tap; empty skips the tap.
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
 
       # SLSA build provenance, verifiable with `gh attestation verify`.
       # GitHub only offers attestations on private repositories with

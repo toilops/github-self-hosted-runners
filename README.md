@@ -54,13 +54,16 @@ credential that can manage runners ([Credentials](https://toilops.github.io/gith
 repository must be private, or the organization runner group must not
 allow public repositories ([why](https://toilops.github.io/github-self-hosted-runners/guides/configuration/#public-repositories)).
 
-1. **Install ghsr.** Download the archive for your OS and architecture from
-   the [releases](https://github.com/toilops/github-self-hosted-runners/releases)
-   (verify it: [Install → Verify it](https://toilops.github.io/github-self-hosted-runners/getting-started/install/#verify-it)), or with Go:
+1. **Install ghsr**, with the script (it verifies the download) or Homebrew:
 
    ```sh
-   go install github.com/toilops/github-self-hosted-runners/cmd/ghsr@latest
+   curl -fsSL https://github.com/toilops/github-self-hosted-runners/releases/latest/download/install.sh | sh
+   # or
+   brew install toilops/tap/ghsr
    ```
+
+   Or [by hand](https://toilops.github.io/github-self-hosted-runners/getting-started/install/#by-hand)
+   from the releases, or with Go.
 
 2. **Write a config.** The quickest way is `ghsr init --repo you/app` (or
    `--org your-org`): it creates a private GitHub App for ghsr in your

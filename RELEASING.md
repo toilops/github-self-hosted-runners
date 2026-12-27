@@ -14,8 +14,10 @@ then:
      GitHub OIDC identity, and the signature is recorded in the public Rekor
      transparency log. The bundle is
      `ghsr_<version>_SHA256SUMS.sigstore.json`;
-   - publishes the GitHub release with the archives, checksums, bundle and a
-     changelog;
+   - publishes the GitHub release with the archives, `install.sh`,
+     checksums, bundle and a changelog;
+   - updates the Homebrew cask in `toilops/homebrew-tap` (full releases
+     only; see [Homebrew tap](#homebrew-tap));
 4. adds a SLSA build provenance attestation for the archives and checksums
    (public repositories only; GitHub needs Enterprise Cloud for attestations
    on private ones, so the step is skipped while the repository is private).
@@ -29,8 +31,8 @@ No signing keys are stored anywhere: the signature proves the file came from
 
    ```sh
    git switch main && git pull
-   git tag -s v0.1.0 -m "v0.1.0"    # -a if you don't sign tags
-   git push origin v0.1.0
+   git tag -s v0.2.0 -m "v0.2.0"    # -a if you don't sign tags
+   git push origin v0.2.0
    ```
 
 2. Approve the run: the release job waits on the `release` environment.
@@ -67,6 +69,24 @@ Required alongside it:
 
 Also recommended: **Immutable releases** (Settings → General → Releases), so
 published assets can't be replaced.
+
+### Homebrew tap
+
+`brew install toilops/tap/ghsr` installs the cask GoReleaser writes to
+[toilops/homebrew-tap](https://github.com/toilops/homebrew-tap). One-time
+setup, **before the next release**, since the install docs describe it:
+
+1. Create the public repository `toilops/homebrew-tap`, with a README so it
+   has a default branch.
+2. Create a fine-grained token with `toilops` as the resource owner, access
+   to only that repository, and *Contents: Read and write*.
+3. Save it as the secret `HOMEBREW_TAP_TOKEN` in the `release` environment
+   of this repository, so only an approved release can read it.
+
+Without the secret a release still succeeds and leaves the tap alone. An
+expired token fails the GoReleaser step after the GitHub release is
+published: renew the token, then copy the cask by hand or tag a patch
+release.
 
 ## Documentation site
 
@@ -111,7 +131,7 @@ release notes.
 The release job holds a write token and the OIDC token that signs, so it
 runs no third-party actions. GoReleaser and cosign are downloaded from their
 GitHub releases and checked against SHA-256 values pinned in
-`.github/workflows/release.yml` (GoReleaser also in `ci.yml`). Dependabot
+`.github/workflows/release.yml` and `ci.yml`. Dependabot
 doesn't update these. To bump one:
 
 1. Take the new version's checksum from its release's checksums file
@@ -126,7 +146,7 @@ Download the archive for your platform, the checksums file and its signature
 bundle from the release page, then:
 
 ```sh
-V=0.1.0
+V=$(gh release view --repo toilops/github-self-hosted-runners --json tagName --jq '.tagName[1:]')   # the latest, or e.g. V=0.1.1
 cosign verify-blob \
   --bundle "ghsr_${V}_SHA256SUMS.sigstore.json" \
   --certificate-identity "https://github.com/toilops/github-self-hosted-runners/.github/workflows/release.yml@refs/tags/v${V}" \

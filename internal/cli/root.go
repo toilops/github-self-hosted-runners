@@ -58,6 +58,8 @@ type app struct {
 	host *host
 	// guide replaces GitHub, the browser and the terminal in ghsr init's tests.
 	guide *guideHooks
+	// releaseAPI replaces publicAPI for doctor's ghsr release check (tests).
+	releaseAPI string
 }
 
 // Execute runs ghsr and returns the process exit code.
@@ -244,7 +246,7 @@ func lockPath(own string) (string, error) {
 	dir := os.Getenv("XDG_STATE_HOME")
 	switch {
 	case os.Geteuid() == 0:
-		dir = "/run/ghsr"
+		dir = rootStateDir
 	case dir != "":
 		dir = filepath.Join(dir, "ghsr")
 	default:
@@ -252,7 +254,7 @@ func lockPath(own string) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		dir = filepath.Join(home, ".local", "state", "ghsr")
+		dir = userStateDir(home)
 	}
 	return filepath.Join(dir, own+".lock"), nil
 }
@@ -276,6 +278,8 @@ func lock(own string) (release func(), err error) {
 		f.Close()
 		return nil, fmt.Errorf("ghsr up is already running for this config (pid %s); stop it first (Ctrl-C, or ghsr service stop)", string(pid))
 	}
+	// The version goes first: a lock naming our pid means it is there.
+	_ = os.WriteFile(versionPath(path), fmt.Appendf(nil, "%d %s\n", os.Getpid(), version()), 0o600)
 	_ = f.Truncate(0)
 	_, _ = f.WriteAt([]byte(strconv.Itoa(os.Getpid())), 0)
 	return func() { f.Close() }, nil
