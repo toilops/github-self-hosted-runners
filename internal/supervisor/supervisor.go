@@ -125,11 +125,16 @@ func (s *Supervisor) Run(ctx context.Context) error {
 	// One pool that can't start doesn't hold up the others: manage retries it.
 	pools := make([]*pool, len(s.Config.Runners))
 	errs := make([]error, len(s.Config.Runners))
-	var ready *pool
+	var preparing sync.WaitGroup
 	for i, r := range s.Config.Runners {
-		pools[i], errs[i] = s.prepare(ctx, r)
-		if errs[i] == nil && ready == nil {
-			ready = pools[i]
+		preparing.Go(func() { pools[i], errs[i] = s.prepare(ctx, r) })
+	}
+	preparing.Wait()
+	var ready *pool
+	for i, p := range pools {
+		if errs[i] == nil {
+			ready = p
+			break
 		}
 	}
 	if ready == nil {
@@ -229,7 +234,6 @@ func (s *Supervisor) prepare(ctx context.Context, r config.Runner) (*pool, error
 		return nil, err
 	}
 	p.network = n
-	s.removeOrphans(ctx, p)
 	return p, nil
 }
 
@@ -267,9 +271,15 @@ func (s *Supervisor) checkSafe(ctx context.Context, p *pool) error {
 // check, so an error there keeps the pool paused.
 func (s *Supervisor) manage(ctx context.Context, r config.Runner, p *pool, err error) {
 	log := s.Log.With("runner", r.Name)
-	failures := 0
+	failures, cleaned := 0, false
 	for {
 		if err == nil {
+			// Only once: a runner another machine has just registered for this
+			// pool also looks offline until it connects.
+			if !cleaned {
+				s.removeOrphans(ctx, p)
+				cleaned = true
+			}
 			failures = 0
 			err = s.serve(ctx, p)
 		}

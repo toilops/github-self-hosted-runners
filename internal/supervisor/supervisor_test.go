@@ -53,6 +53,8 @@ func (f *fakeGitHub) DeleteRunner(_ context.Context, _ string, id int64) error {
 	return nil
 }
 func (f *fakeGitHub) ListRunners(context.Context, string) ([]github.Runner, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	return f.runners, nil
 }
 func (f *fakeGitHub) RunnerGroupByName(_ context.Context, _, name string) (*github.RunnerGroup, error) {
@@ -371,6 +373,10 @@ func TestPoolPausesWhilePublic(t *testing.T) {
 	go func() { done <- s.Run(ctx) }()
 	waitFor(t, func() bool { return d.nRuns() == 1 })
 
+	// While paused, another machine registers a runner for the same pool.
+	gh.mu.Lock()
+	gh.runners = []github.Runner{{ID: 99, Name: "ui-0a1b2c3d", Status: "offline"}}
+	gh.mu.Unlock()
 	set(true, nil)
 	waitFor(t, func() bool { gh.mu.Lock(); defer gh.mu.Unlock(); return len(gh.deleted) == 1 })
 	checks(3)
@@ -388,7 +394,7 @@ func TestPoolPausesWhilePublic(t *testing.T) {
 	checks(3)
 	gh.mu.Lock()
 	if len(gh.deleted) != 1 {
-		t.Errorf("a failed re-check stopped the pool: %v", gh.deleted)
+		t.Errorf("a failed re-check stopped the pool, or resuming deleted another machine's runner: %v", gh.deleted)
 	}
 	gh.mu.Unlock()
 
