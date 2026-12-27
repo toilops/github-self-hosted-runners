@@ -13,11 +13,13 @@ FROM ${GHSR_BASE}
 USER root
 
 # newuidmap and newgidmap get exactly the capability each needs, as file
-# capabilities, and nothing in the image is left setuid or setgid: no
+# capabilities. Nothing else in the image keeps any (the runner image has a
+# GStreamer helper with some), and nothing is setuid or setgid: no
 # process in the sidecar can become the host's uid 0 by running a file.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends uidmap slirp4netns iproute2 libcap2-bin \
  && find / -xdev -type f -perm /6000 -exec chmod a-s {} + \
+ && getcap -r / 2>/dev/null | sed 's/ [^ ]*$//' | xargs -r -d '\n' -n1 setcap -r \
  && setcap cap_setuid=ep /usr/bin/newuidmap \
  && setcap cap_setgid=ep /usr/bin/newgidmap \
  && rm -rf /var/lib/apt/lists/* \
