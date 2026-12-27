@@ -44,4 +44,11 @@ group that allows public repositories, unless the runner sets
 run code on your machine. It checks at start and every five minutes, and
 pauses a pool whose repository or group becomes public, cancelling its
 running jobs. The pool resumes by itself once a check shows it is private
-again; if GitHub can't be asked, it stays paused.
+again.
+
+- If a check fails because GitHub can't be asked, a paused pool stays paused,
+  and a pool that is serving keeps serving.
+- Before you make a repository private again, cancel any runs that were queued
+  while it was public. A resumed pool may otherwise pick them up.
+- If no pool can be served when ghsr starts, `ghsr up` exits with an error
+  instead of pausing. A background service is then restarted until one can.
