@@ -32,7 +32,9 @@ type host struct {
 	getenv     func(string) string
 	executable func() (string, error)
 	cmd        service.Runner
-	sleep      func(time.Duration)
+	// binaryCheck is checkNotReplaceable, except in tests.
+	binaryCheck func(path string, trusted []uint32) error
+	sleep       func(time.Duration)
 }
 
 func (a *app) hostInfo() (*host, error) {
@@ -46,7 +48,7 @@ func (a *app) hostInfo() (*host, error) {
 	return &host{
 		goos: runtime.GOOS, euid: os.Geteuid(), uid: os.Getuid(), user: cur,
 		lookup: user.Lookup, getenv: os.Getenv, executable: executable,
-		cmd: service.Exec{},
+		cmd: service.Exec{}, binaryCheck: checkNotReplaceable,
 	}, nil
 }
 
@@ -198,7 +200,19 @@ func executable() (string, error) {
 			return abs, nil
 		}
 	}
-	return self, nil
+	return brewLink(self), nil
+}
+
+// brewLink is the bin link for a binary inside a Homebrew cask, whose own
+// path has the version in it and goes away with the next upgrade. sudo's
+// PATH usually leaves Homebrew out, so $PATH alone doesn't find the link.
+func brewLink(self string) string {
+	if prefix, _, ok := strings.Cut(self, "/Caskroom/"); ok {
+		if link := filepath.Join(prefix, "bin", "ghsr"); sameFile(link, self) {
+			return link
+		}
+	}
+	return self
 }
 
 func sameFile(a, b string) bool {
@@ -341,9 +355,10 @@ func readableBy(path string, u *user.User) error {
 }
 
 // serviceDrift lists what has changed since the service was installed:
-// a moved binary, a process older than the binary, a missing config, or credentials that no
-// longer match the config. It compares the installed unit's recorded spec
-// with this machine, not with what this caller would install.
+// a moved binary, a process older than the binary, a missing config, or
+// credentials that no longer match the config. It compares the installed
+// unit's recorded spec with this machine, not with what this caller would
+// install.
 func (a *app) serviceDrift(h *host, spec service.Spec, st service.State) []string {
 	var notes []string
 	if old := outdatedProcess(h, spec, st); old != "" {
@@ -446,10 +461,13 @@ terminal, restarts if it stops, and starts again after a reboot.
           at login; logs go to ~/Library/Logs/ghsr/.
 
 Run install again after upgrading or moving ghsr or the config: it rewrites
-the unit and restarts the service if the unit changed or the running process
-is an older ghsr. A restart cancels
-running jobs, so install and restart refuse while jobs are running unless
-you pass --force. ghsr logs shows its output.`,
+the unit, and restarts the service if the unit changed or the running
+process is an older ghsr. A restart cancels running jobs, so install and
+restart refuse while jobs are running unless you pass --force. ghsr logs
+shows its output.
+
+A system unit needs a ghsr that only root (or the account the unit runs as)
+can change, such as one in /usr/local/bin. Homebrew's is for user services.`,
 	}
 
 	var inst serviceOpts
@@ -474,6 +492,10 @@ you pass --force. ghsr logs shows its output.`,
 			}
 			if err := a.checkServiceConfig(h, m.Spec); err != nil {
 				return err
+			}
+			if err := checkServiceBinary(h, m.Spec); err != nil {
+				return fmt.Errorf("not installing a service that runs %s as %s: %w, so another account could replace what the service runs\n"+
+					"use a ghsr only root can change, for example in /usr/local/bin: %s", m.Spec.Binary, m.Spec.User, err, installDocs)
 			}
 			if printOnly {
 				data, err := m.Spec.Render()
@@ -597,6 +619,9 @@ you pass --force. ghsr logs shows its output.`,
 		fmt.Fprintf(a.out, "runs:    %s up --config %s\n", m.Spec.Binary, m.Spec.Config)
 		if m.Spec.User != "" {
 			fmt.Fprintf(a.out, "as:      %s\n", m.Spec.User)
+		}
+		if err := checkServiceBinary(h, m.Spec); isReplaceable(err) {
+			fmt.Fprintf(a.out, "warning: %v, so another account could replace what the service runs as %s; see ghsr doctor\n", err, m.Spec.User)
 		}
 		for _, d := range a.serviceDrift(h, m.Spec, st) {
 			fmt.Fprintf(a.out, "note:    %s; run ghsr service install again\n", d)

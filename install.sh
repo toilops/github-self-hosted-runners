@@ -1,7 +1,7 @@
 #!/bin/sh
 # Installs or upgrades ghsr from its GitHub releases:
 #
-#   curl -fsSL https://github.com/toilops/github-self-hosted-runners/releases/latest/download/install.sh | sh
+#   curl --proto '=https' --tlsv1.2 -fsSL https://github.com/toilops/github-self-hosted-runners/releases/latest/download/install.sh | sh
 #
 # Picks the archive for this machine, checks it against the release's
 # SHA-256 checksums, checks the checksums' signature when cosign is
@@ -9,6 +9,7 @@
 #
 #   GHSR_VERSION      version to install, e.g. 0.2.0 (default: the latest release)
 #   GHSR_INSTALL_DIR  where to put it (default: /usr/local/bin)
+#   GHSR_REQUIRE_SIGNATURE=1  fail if the signature can't be checked
 set -eu
 
 repo=toilops/github-self-hosted-runners
@@ -19,6 +20,8 @@ die() {
 	echo "ghsr install: $*" >&2
 	exit 1
 }
+# HTTPS only, across redirects too.
+fetch() { curl --proto '=https' --tlsv1.2 "$@"; }
 need() { command -v "$1" >/dev/null 2>&1 || die "needs $1"; }
 
 # Prints the platform the way release archives name it, e.g. linux_arm64.
@@ -42,7 +45,7 @@ platform() {
 
 # releases/latest redirects to releases/tag/v<version>.
 latest_version() {
-	url=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "$releases/latest") || die "couldn't find the latest release"
+	url=$(fetch -fsSLI -o /dev/null -w '%{url_effective}' "$releases/latest") || die "couldn't find the latest release"
 	case "$url" in
 	*/tag/v*) echo "${url##*/tag/v}" ;;
 	*) die "couldn't find the latest release (got $url)" ;;
@@ -57,9 +60,15 @@ sha256() {
 	fi | cut -d ' ' -f 1
 }
 
+# The signature can't be checked: fine, unless it is required.
+unsigned() {
+	[ "${GHSR_REQUIRE_SIGNATURE:-}" != 1 ] || die "$1, and GHSR_REQUIRE_SIGNATURE=1 is set; nothing was installed"
+	say "WARNING: $1, so only the checksum was checked, not who published this release"
+}
+
 verify_signature() {
 	if ! command -v cosign >/dev/null 2>&1; then
-		say "cosign isn't installed, so the signature wasn't checked (the checksum was)"
+		unsigned "cosign isn't installed"
 		return
 	fi
 	# The signature is in a format that cosign 3 expects, and that later
@@ -69,11 +78,11 @@ verify_signature() {
 	if [ "${major:-0}" -lt 3 ]; then
 		flag=--new-bundle-format
 		if ! cosign verify-blob --help 2>&1 | grep -q -e "$flag"; then
-			say "this cosign is too old for the signature, so it wasn't checked (the checksum was); cosign 3 can"
+			unsigned "this cosign is too old for the signature (use cosign 3)"
 			return
 		fi
 	fi
-	curl -fsSLo "$tmp/$sums.sigstore.json" "$base/$sums.sigstore.json" || die "couldn't download the signature"
+	fetch -fsSLo "$tmp/$sums.sigstore.json" "$base/$sums.sigstore.json" || die "couldn't download the signature"
 	cosign verify-blob $flag \
 		--bundle "$tmp/$sums.sigstore.json" \
 		--certificate-identity "https://github.com/$repo/.github/workflows/release.yml@refs/tags/v$version" \
@@ -105,8 +114,8 @@ main() {
 	trap 'exit 1' HUP INT TERM
 
 	say "downloading ghsr $version ($platform)"
-	curl -fsSLo "$tmp/$archive" "$base/$archive" || die "couldn't download $base/$archive"
-	curl -fsSLo "$tmp/$sums" "$base/$sums" || die "couldn't download $base/$sums"
+	fetch -fsSLo "$tmp/$archive" "$base/$archive" || die "couldn't download $base/$archive"
+	fetch -fsSLo "$tmp/$sums" "$base/$sums" || die "couldn't download $base/$sums"
 
 	verify_signature
 	want=$(awk -v f="$archive" '$2 == f { print $1 }' "$tmp/$sums")
@@ -133,6 +142,10 @@ main() {
 	*":$dir:"*) ;;
 	*) say "$dir isn't on your PATH" ;;
 	esac
+	first=$(command -v ghsr || true)
+	if [ -n "$first" ] && ! cmp -s "$first" "$dir/ghsr"; then
+		say "WARNING: $first is another ghsr, and comes first on your PATH: remove it, or put $dir before it"
+	fi
 	say "new here? run: ghsr init"
 	say "upgrading a service? run: ghsr service install"
 }

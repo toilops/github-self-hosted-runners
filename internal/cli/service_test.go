@@ -80,9 +80,10 @@ func newTestEnv(t *testing.T) *testEnv {
 			}
 			return nil, user.UnknownUserError(n)
 		},
-		getenv:     func(k string) string { return map[string]string{"DOCKER_HOST": "unix:///tmp/d.sock"}[k] },
-		executable: func() (string, error) { return bin, nil },
-		cmd:        e.rec,
+		getenv:      func(k string) string { return map[string]string{"DOCKER_HOST": "unix:///tmp/d.sock"}[k] },
+		executable:  func() (string, error) { return bin, nil },
+		cmd:         e.rec,
+		binaryCheck: func(string, []uint32) error { return nil },
 	}
 	return e
 }
@@ -341,6 +342,7 @@ func TestOutdatedServiceProcess(t *testing.T) {
 		{"older, root", "root", "99 0.1.1\n", "still ghsr 0.1.1, not the installed 0.2.0"},
 		{"not recorded", "a", "", "from an older ghsr"},
 		{"record of another run", "a", "98 0.2.0\n", "from an older ghsr"},
+		{"not a version", "a", "99 \x1b[2Jfake\n", "from an older ghsr"},
 		{"same", "a", "99 0.2.0\n", ""},
 		{"same, go install", "a", "99 v0.2.0\n", ""},
 	} {

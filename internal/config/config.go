@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -321,6 +322,9 @@ func (c *Config) Validate() error {
 
 	if !strings.HasPrefix(c.APIURL, "https://") {
 		bad("api_url must be an https:// URL")
+	} else if u, err := url.Parse(c.APIURL); err != nil || u.User != nil {
+		// Without the URL, or a parse error, which would show the password.
+		bad("api_url must be a plain URL without a user name or password")
 	}
 
 	switch a := c.Auth; {
@@ -470,12 +474,26 @@ func (c *Config) Path(p string) string {
 }
 
 // Effective renders the config as YAML with its defaults filled in and
-// unset settings left out. The result parses back to the same config.
+// unset settings left out, and paths made absolute, so the result means the
+// same wherever it is saved.
 // Credentials are never in the config itself, only where to find them.
 func (c *Config) Effective() ([]byte, error) {
 	e := *c
 	firewall := c.Network.FirewallEnabled()
 	e.Network.Firewall = &firewall
+	if c.Dir != "" {
+		if c.Auth.GitHubApp != nil {
+			app := *c.Auth.GitHubApp
+			app.PrivateKeyFile = c.Path(app.PrivateKeyFile)
+			e.Auth.GitHubApp = &app
+		}
+		if c.Auth.Token != nil {
+			tok := *c.Auth.Token
+			tok.File = c.Path(tok.File)
+			e.Auth.Token = &tok
+		}
+		e.Image.Extra = c.Path(c.Image.Extra)
+	}
 	var doc yaml.Node
 	if err := doc.Encode(e); err != nil {
 		return nil, err

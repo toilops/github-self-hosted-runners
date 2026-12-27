@@ -18,6 +18,8 @@ import (
 // redirect, to install.sh.
 const fakeCurl = `#!/bin/sh
 for url; do :; done
+[ "$1 $2 $3" = "--proto =https --tlsv1.2" ] || exit 3
+shift 3
 case "$1" in
 -fsSLI) echo "https://github.com/toilops/github-self-hosted-runners/releases/tag/v1.2.3" ;;
 -fsSLo) case "$url" in */download/v1.2.3/*) cp "$RELEASE/${url##*/}" "$2" ;; *) exit 22 ;; esac ;;
@@ -50,6 +52,7 @@ func TestInstallScript(t *testing.T) {
 		env        []string
 		cosign     string // its version; "" when it isn't installed
 		cosignExit string
+		other      bool // an older ghsr is on PATH already
 		want       string
 		fails      bool
 	}{
@@ -61,6 +64,10 @@ func TestInstallScript(t *testing.T) {
 		{name: "good signature", cosign: "v3.1.6", cosignExit: "0", want: "signature verified"},
 		{name: "good signature, cosign 2", cosign: "v2.6.1", cosignExit: "0", want: "signature verified"},
 		{name: "bad signature", cosign: "v3.1.6", cosignExit: "1", want: "couldn't verify the signature", fails: true},
+		{name: "signature required", env: []string{"GHSR_REQUIRE_SIGNATURE=1"}, want: "GHSR_REQUIRE_SIGNATURE", fails: true},
+		{name: "signature required, old cosign", env: []string{"GHSR_REQUIRE_SIGNATURE=1"}, cosign: "v2.2.0", want: "GHSR_REQUIRE_SIGNATURE", fails: true},
+		{name: "signature required and good", env: []string{"GHSR_REQUIRE_SIGNATURE=1"}, cosign: "v3.1.6", cosignExit: "0", want: "signature verified"},
+		{name: "another ghsr first on PATH", other: true, want: "is another ghsr, and comes first on your PATH"},
 		{name: "old cosign", cosign: "v2.2.0", cosignExit: "1", want: "too old"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -80,7 +87,7 @@ func TestInstallScript(t *testing.T) {
 			os.WriteFile(filepath.Join(bin, "curl"), []byte(fakeCurl), 0o755)
 			// Only the tools the script needs, so a cosign on this machine
 			// isn't found.
-			for _, tool := range []string{"sh", "uname", "sysctl", "mktemp", "rm", "cp", "cat", "cut", "awk", "grep", "sed", "tar", "gzip", "install", "mv", "mkdir", "sha256sum", "shasum", "perl"} {
+			for _, tool := range []string{"sh", "uname", "sysctl", "mktemp", "rm", "cp", "cat", "cut", "awk", "grep", "sed", "cmp", "tar", "gzip", "install", "mv", "mkdir", "sha256sum", "shasum", "perl"} {
 				for _, d := range []string{"/usr/bin", "/bin", "/usr/sbin", "/sbin"} {
 					if p := filepath.Join(d, tool); fileExists(p) {
 						os.Symlink(p, filepath.Join(bin, tool))
@@ -90,6 +97,9 @@ func TestInstallScript(t *testing.T) {
 			}
 			if tc.cosign != "" {
 				os.WriteFile(filepath.Join(bin, "cosign"), []byte(fakeCosign), 0o755)
+			}
+			if tc.other {
+				os.WriteFile(filepath.Join(bin, "ghsr"), []byte("#!/bin/sh\n"), 0o755)
 			}
 			// An earlier version stays put when the install fails.
 			target := filepath.Join(dest, "ghsr")
@@ -111,11 +121,6 @@ func TestInstallScript(t *testing.T) {
 			}
 		})
 	}
-}
-
-func fileExists(path string) bool {
-	_, err := os.Stat(path)
-	return err == nil
 }
 
 func tarball(t *testing.T, ghsr string) []byte {

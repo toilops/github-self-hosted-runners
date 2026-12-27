@@ -166,8 +166,8 @@ func (a *app) configCmd() *cobra.Command {
 	show := &cobra.Command{
 		Use:   "show",
 		Short: "Print the config with every default filled in",
-		Long: `Prints the config ghsr would use: your file with every default filled in.
-It is valid as a config file itself. Credentials aren't printed, only where
+		Long: `Prints the config ghsr would use: your file with every default filled in
+and paths made absolute. It is valid as a config file itself. Credentials aren't printed, only where
 they are kept (a file, an environment variable or a secret store).`,
 		Args: cobra.NoArgs,
 		RunE: func(*cobra.Command, []string) error {

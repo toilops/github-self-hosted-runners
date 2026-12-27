@@ -193,3 +193,12 @@ runners: [{name: a, organization: o, runner_group: "123", installation_id: 5, co
 		})
 	}
 }
+
+func TestAPIURLWithPassword(t *testing.T) {
+	for _, u := range []string{"https://user:s3cret@ghe.example/api/v3", "https://user:s3cret@ghe.example:x/"} {
+		_, err := Parse([]byte("api_url: " + u + "\nauth: {token: {env: T}}\nrunners: [{name: a, repository: o/r, labels: [x]}]"))
+		if err == nil || !strings.Contains(err.Error(), "api_url") || strings.Contains(err.Error(), "s3cret") {
+			t.Errorf("%s: %v", u, err)
+		}
+	}
+}

@@ -7,20 +7,22 @@ Docker, Docker Desktop, OrbStack or Colima).
 ## Install script
 
 ```sh
-curl -fsSL https://github.com/toilops/github-self-hosted-runners/releases/latest/download/install.sh | sh
+curl --proto '=https' --tlsv1.2 -fsSL https://github.com/toilops/github-self-hosted-runners/releases/latest/download/install.sh | sh
 ```
 
 It picks the archive for your platform, checks it against the release's
 checksums, and puts `ghsr` in `/usr/local/bin`, with `sudo` if that needs
 it. If [cosign](https://docs.sigstore.dev/) is installed (version 3, or a
-recent 2) it also checks the signature on the checksums. If a check fails, it installs
+recent 2) it also checks the signature on the checksums, which proves who
+published them; without cosign it says so and goes by the checksums alone. If a check fails, it installs
 nothing.
 
-To choose the version or the directory:
+To choose the version or the directory, or to fail when the signature can't
+be checked:
 
 ```sh
-curl -fsSL https://github.com/toilops/github-self-hosted-runners/releases/latest/download/install.sh |
-  GHSR_VERSION=0.2.0 GHSR_INSTALL_DIR=~/.local/bin sh
+curl --proto '=https' --tlsv1.2 -fsSL https://github.com/toilops/github-self-hosted-runners/releases/latest/download/install.sh |
+  GHSR_VERSION=0.2.0 GHSR_INSTALL_DIR=~/.local/bin GHSR_REQUIRE_SIGNATURE=1 sh
 ```
 
 ## Homebrew
@@ -30,6 +32,17 @@ On macOS and Linux:
 ```sh
 brew install toilops/tap/ghsr
 ```
+
+Homebrew checks the download against the checksum in the tap. It doesn't
+check the cosign signature.
+
+!!! note "System services on Linux"
+
+    A system service (`sudo ghsr service install`) needs a ghsr that only
+    root can change, or whoever can change it becomes root. Homebrew's
+    belongs to your user, as does one in `~/.local/bin`, so ghsr refuses
+    them there: use the install script with its default directory. Your own
+    user service can use any of them.
 
 ## By hand
 

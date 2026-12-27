@@ -2,10 +2,13 @@ package cli
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/toilops/github-self-hosted-runners/internal/service"
 )
@@ -44,22 +47,53 @@ func runningVersion(h *host, spec service.Spec, st service.State) (v string, kno
 	}
 	for _, p := range paths {
 		// Only a lock naming the service's own pid says anything about it.
-		data, err := os.ReadFile(p)
+		data, err := readSmall(p)
 		if err != nil || strings.TrimSpace(string(data)) != strconv.Itoa(st.PID) {
 			continue
 		}
-		data, err = os.ReadFile(versionPath(p))
+		data, err = readSmall(versionPath(p))
 		if err != nil && !os.IsNotExist(err) {
 			return "", false
 		}
 		pid, v, _ := strings.Cut(strings.TrimSpace(string(data)), " ")
-		if pid != strconv.Itoa(st.PID) {
-			return "", true // left by another run
+		if pid != strconv.Itoa(st.PID) || !versionTextRE.MatchString(v) {
+			return "", true // left by another run, or not ours
 		}
 		return v, true
 	}
 	return "", false
 }
+
+var versionTextRE = regexp.MustCompile(`^[0-9A-Za-z.+-]{1,128}$`)
+
+// readSmall reads a state file. Root reads these from the home directory
+// of the account a service runs as, so it doesn't follow a symlink there,
+// wait on a pipe or read without end.
+func readSmall(path string) ([]byte, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	if fi, err := f.Stat(); err != nil {
+		return nil, err
+	} else if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s isn't a regular file", path)
+	}
+	return io.ReadAll(io.LimitReader(f, 256))
+}
+
+// versionRecorded reports whether lock could record this process's version.
+func versionRecorded(own string) bool {
+	path, err := lockPath(own)
+	if err != nil {
+		return false
+	}
+	data, err := readSmall(versionPath(path))
+	return err == nil && string(data) == versionRecord()
+}
+
+func versionRecord() string { return fmt.Sprintf("%d %s\n", os.Getpid(), version()) }
 
 // outdatedProcess says so when the service still runs another version than
 // the binary its unit names, or returns "". It only knows that binary's

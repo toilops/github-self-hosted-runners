@@ -52,16 +52,16 @@ signs:
 snapshot:
   version_template: "{{ incpatch .Version }}-next"
 
-# `brew install toilops/tap/ghsr`, on macOS and Linux. Without the
-# HOMEBREW_TAP_TOKEN secret the cask is only written to dist/, and "auto"
-# keeps pre-releases out of the tap. See RELEASING.md, "Homebrew tap".
+# `brew install toilops/tap/ghsr`, on macOS and Linux. GoReleaser only
+# writes the cask to dist/: release.yml's homebrew job puts it in the tap,
+# so the tap's token is never in the job that signs. See RELEASING.md,
+# "Homebrew tap".
 homebrew_casks:
   - name: ghsr
     repository:
       owner: toilops
       name: homebrew-tap
-      token: "{{ .Env.HOMEBREW_TAP_TOKEN }}"
-    skip_upload: '{{ if envOrDefault "HOMEBREW_TAP_TOKEN" "" }}auto{{ else }}true{{ end }}'
+    skip_upload: true
     homepage: https://toilops.github.io/github-self-hosted-runners/
     description: Hardened, ephemeral GitHub Actions runners in Docker
     # The binary isn't notarized by Apple, so macOS would refuse to run it.

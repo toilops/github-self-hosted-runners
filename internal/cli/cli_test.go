@@ -120,7 +120,7 @@ func TestConfigShow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{path, "file: token", "firewall: true", "auto_update: daily", "memory: 4g", "count: 1"} {
+	for _, want := range []string{path, "file: " + filepath.Join(dir, "token"), "firewall: true", "auto_update: daily", "memory: 4g", "count: 1"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("no %q in:\n%s", want, out)
 		}
@@ -136,6 +136,15 @@ func TestMissingConfigHint(t *testing.T) {
 	_, err := run(t, "status", "-c", filepath.Join(t.TempDir(), "none.yaml"))
 	if err == nil || !strings.Contains(err.Error(), "`ghsr init`") || !strings.Contains(err.Error(), "`ghsr config init`") {
 		t.Errorf("err = %v", err)
+	}
+	if os.Geteuid() != 0 {
+		// Beside a root service, ghsr init would set up a second App.
+		old := systemConfig
+		systemConfig = filepath.Join(t.TempDir(), "config.yaml")
+		t.Cleanup(func() { systemConfig = old })
+		if msg := missingConfig("/home/a/config.yaml", false).Error(); !strings.Contains(msg, "use sudo") {
+			t.Errorf("beside a root setup: %s", msg)
+		}
 	}
 	// Under sudo: both running as root and going back to your own config.
 	msg := missingConfig("/etc/ghsr/config.yaml", true).Error()

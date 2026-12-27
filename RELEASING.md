@@ -16,11 +16,12 @@ then:
      `ghsr_<version>_SHA256SUMS.sigstore.json`;
    - publishes the GitHub release with the archives, `install.sh`,
      checksums, bundle and a changelog;
-   - updates the Homebrew cask in `toilops/homebrew-tap` (full releases
-     only; see [Homebrew tap](#homebrew-tap));
 4. adds a SLSA build provenance attestation for the archives and checksums
    (public repositories only; GitHub needs Enterprise Cloud for attestations
-   on private ones, so the step is skipped while the repository is private).
+   on private ones, so the step is skipped while the repository is private);
+5. for full releases, updates the Homebrew cask
+   ([Homebrew tap](#homebrew-tap)) and the
+   [documentation site](#documentation-site).
 
 No signing keys are stored anywhere: the signature proves the file came from
 `release.yml` running on a tag of this repository.
@@ -66,27 +67,35 @@ Required alongside it:
   `environment:` line lives in the `release.yml` of the tagged commit, so
   anyone who can push a `v*` tag could tag a commit without it, and the
   signature would still verify as `release.yml@refs/tags/<tag>`.
-
-Also recommended: **Immutable releases** (Settings → General → Releases), so
-published assets can't be replaced.
+- **Immutable releases** (Settings → General → Releases), so published
+  assets can't be replaced. `install.sh` is one of them, and it is what
+  checks the others for people who don't check by hand.
 
 ### Homebrew tap
 
-`brew install toilops/tap/ghsr` installs the cask GoReleaser writes to
-[toilops/homebrew-tap](https://github.com/toilops/homebrew-tap). One-time
-setup, **before the next release**, since the install docs describe it:
+`brew install toilops/tap/ghsr` installs the cask in
+[toilops/homebrew-tap](https://github.com/toilops/homebrew-tap). GoReleaser
+writes it, and the `homebrew` job commits it there after a full release.
+
+Whoever can write to the tap decides what `brew upgrade` installs: Homebrew
+checks a download against the SHA-256 in the cask, not against the cosign
+signature. So keep the tap as closed as this repository. One-time setup,
+**before the next release**, since the install docs describe it:
 
 1. Create the public repository `toilops/homebrew-tap`, with a README so it
-   has a default branch.
-2. Create a fine-grained token with `toilops` as the resource owner, access
-   to only that repository, and *Contents: Read and write*.
-3. Save it as the secret `HOMEBREW_TAP_TOKEN` in the `release` environment
-   of this repository, so only an approved release can read it.
+   has a default branch. Give nobody else write access.
+2. Add a branch ruleset for its default branch that blocks force pushes and
+   deletions, so a bad change can't be hidden.
+3. Create a fine-grained token with `toilops` as the resource owner, access
+   to only that repository, *Contents: Read and write*, and an expiry of 90
+   days or less.
+4. In this repository, create the environment `homebrew-tap` with one
+   deployment **tag** rule, `v*`, and save the token there as the secret
+   `HOMEBREW_TAP_TOKEN`.
 
-Without the secret a release still succeeds and leaves the tap alone. An
-expired token fails the GoReleaser step after the GitHub release is
-published: renew the token, then copy the cask by hand or tag a patch
-release.
+Without the secret the job does nothing. If the token has expired, only
+that job fails: the release, its provenance and the docs are already
+complete. Save a new token, then use *Re-run failed jobs* on that run.
 
 ## Documentation site
 

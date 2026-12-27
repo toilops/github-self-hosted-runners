@@ -134,6 +134,14 @@ func (a *app) loadConfig() (*config.Config, error) {
 	return c, err
 }
 
+// systemConfig is config.SystemPath, except in tests.
+var systemConfig = config.SystemPath
+
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
 // missingConfig says how to create the config. Under sudo, root's config
 // (/etc/ghsr) is used, so a config the user already has isn't found.
 func missingConfig(path string, sudo bool) error {
@@ -141,6 +149,11 @@ func missingConfig(path string, sudo bool) error {
 		return fmt.Errorf("no config at %s, which is where ghsr looks under sudo\n"+
 			"to run ghsr as root, create it: sudo ghsr init (or sudo ghsr config init, with a GitHub App or token you already have)\n"+
 			"to use your own config, run ghsr without sudo, or pass -c <file>", path)
+	}
+	if dir := filepath.Dir(systemConfig); path != systemConfig && os.Geteuid() != 0 && fileExists(dir) {
+		return fmt.Errorf("no config at %s\n"+
+			"this machine has a ghsr set up for root in %s: use sudo to work with it\n"+
+			"to set up a separate one for your account: ghsr init", path, dir)
 	}
 	return fmt.Errorf("no config at %s; run `ghsr init` to set ghsr up, or `ghsr config init` if you already have a GitHub App or token", path)
 }
@@ -279,7 +292,7 @@ func lock(own string) (release func(), err error) {
 		return nil, fmt.Errorf("ghsr up is already running for this config (pid %s); stop it first (Ctrl-C, or ghsr service stop)", string(pid))
 	}
 	// The version goes first: a lock naming our pid means it is there.
-	_ = os.WriteFile(versionPath(path), fmt.Appendf(nil, "%d %s\n", os.Getpid(), version()), 0o600)
+	_ = os.WriteFile(versionPath(path), []byte(versionRecord()), 0o600)
 	_ = f.Truncate(0)
 	_, _ = f.WriteAt([]byte(strconv.Itoa(os.Getpid())), 0)
 	return func() { f.Close() }, nil
@@ -337,6 +350,9 @@ cancels running jobs gracefully and removes their registrations.`,
 				return err
 			}
 			defer release()
+			if !versionRecorded(own) {
+				log.Warn("couldn't record this ghsr's version in the state directory; ghsr service install will think it is outdated and restart it")
+			}
 			info, err := a.docker.Info(ctx)
 			if err != nil {
 				return err

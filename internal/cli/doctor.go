@@ -29,7 +29,8 @@ const releaseTimeout = 10 * time.Second
 
 const (
 	ghsrRepo    = "toilops/github-self-hosted-runners"
-	upgradeDocs = "https://toilops.github.io/github-self-hosted-runners/getting-started/install/#upgrading"
+	installDocs = "https://toilops.github.io/github-self-hosted-runners/getting-started/install/"
+	upgradeDocs = installDocs + "#upgrading"
 )
 
 type report struct {
@@ -67,7 +68,8 @@ func (a *app) doctorCmd() *cobra.Command {
 credential (and this machine's clock, which GitHub App tokens depend on),
 each runner pool's access and public-repository safety, the runners GitHub
 sees online, Docker, the runner image and whether it is current, that the
-egress firewall can be applied, and the background service. Exits non-zero if anything would stop ghsr from serving jobs.`,
+egress firewall can be applied, and the background service. Exits non-zero
+if anything would stop ghsr from serving jobs.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx, cancel := context.WithTimeout(cmd.Context(), doctorTimeout)
@@ -339,6 +341,10 @@ func (a *app) doctorService(ctx context.Context, m *service.Manager, r *report) 
 			r.warn("ghsr up", "not running", "start it with ghsr up, or in the background with: ghsr service install")
 		}
 		return
+	}
+	if err := checkServiceBinary(h, m.Spec); isReplaceable(err) {
+		r.warn("service", fmt.Sprintf("%v, so another account could replace the ghsr that runs as %s", err, m.Spec.User),
+			"install ghsr where only root can change it, such as /usr/local/bin ("+installDocs+"),\nthen run that ghsr's service install")
 	}
 	desc := fmt.Sprintf("%s %s", kindText(m.Spec.Kind), m.Spec.Name)
 	if !st.Running {
