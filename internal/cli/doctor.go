@@ -79,7 +79,7 @@ service. Exits non-zero if anything would stop ghsr from serving jobs.`,
 }
 
 func (a *app) doctor(ctx context.Context, cmd *cobra.Command, r *report) {
-	r.info("ghsr", fmt.Sprintf("%s (%s/%s)", Version, runtime.GOOS, runtime.GOARCH))
+	r.info("ghsr", fmt.Sprintf("%s (%s/%s)", version(), runtime.GOOS, runtime.GOARCH))
 
 	// With a service installed and no -c, check the config the service
 	// uses, not this user's default.

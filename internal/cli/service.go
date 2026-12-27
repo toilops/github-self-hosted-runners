@@ -253,7 +253,7 @@ func (a *app) serviceConfig(h *host, spec service.Spec) (*config.Config, error) 
 	if runsAsCaller(h, spec) {
 		c, err := config.Load(spec.Config)
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf("no config at %s; run `ghsr config init` first", spec.Config)
+			return nil, missingConfig(spec.Config, h.euid == 0 && h.getenv("SUDO_USER") != "")
 		}
 		return c, err
 	}

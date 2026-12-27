@@ -468,3 +468,47 @@ func (c *Config) Path(p string) string {
 	}
 	return filepath.Join(c.Dir, p)
 }
+
+// Effective renders the config as YAML with its defaults filled in and
+// unset settings left out. The result parses back to the same config.
+// Credentials are never in the config itself, only where to find them.
+func (c *Config) Effective() ([]byte, error) {
+	e := *c
+	firewall := c.Network.FirewallEnabled()
+	e.Network.Firewall = &firewall
+	var doc yaml.Node
+	if err := doc.Encode(e); err != nil {
+		return nil, err
+	}
+	dropUnset(&doc)
+	var buf bytes.Buffer
+	enc := yaml.NewEncoder(&buf)
+	enc.SetIndent(2)
+	if err := enc.Encode(&doc); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), enc.Close()
+}
+
+// dropUnset removes mapping entries that hold null, "", 0 or an empty
+// collection. No setting uses those to mean anything but "not set".
+func dropUnset(n *yaml.Node) {
+	for _, c := range n.Content {
+		dropUnset(c)
+	}
+	if n.Kind != yaml.MappingNode {
+		return
+	}
+	kept := n.Content[:0]
+	for i := 0; i+1 < len(n.Content); i += 2 {
+		v := n.Content[i+1]
+		unset := len(v.Content) == 0
+		if v.Kind == yaml.ScalarNode {
+			unset = v.Tag == "!!null" || v.Value == "" || v.Tag == "!!int" && v.Value == "0"
+		}
+		if !unset {
+			kept = append(kept, n.Content[i], v)
+		}
+	}
+	n.Content = kept
+}

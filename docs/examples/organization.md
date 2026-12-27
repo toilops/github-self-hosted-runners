@@ -24,7 +24,7 @@ named `ghsr`:
     it on the organization, then:
 
     ```sh
-    ghsr config init --org your-org --labels your-org-ghsr --count 3 \
+    ghsr config init --org your-org --runner-group ghsr --labels your-org-ghsr --count 3 \
       --app-id 123456 --installation-id 7890123 --key ~/.config/ghsr/app.pem
     ```
 
@@ -37,14 +37,14 @@ named `ghsr`:
 
     ```sh
     install -m 600 /dev/null ~/.config/ghsr/token && $EDITOR ~/.config/ghsr/token
-    ghsr config init --org your-org --labels your-org-ghsr --count 3 \
+    ghsr config init --org your-org --runner-group ghsr --labels your-org-ghsr --count 3 \
       --token-file ~/.config/ghsr/token
     ```
 
-## 3. Point the pool at the group
+## 3. Check it and start
 
-`config init` doesn't set the runner group; add it, or the runners join the
-organization's default group:
+`--runner-group` puts the pool in the group; without it, the runners join
+the organization's default group. The config now has:
 
 ```yaml title="~/.config/ghsr/config.yaml" hl_lines="10"
 auth:
