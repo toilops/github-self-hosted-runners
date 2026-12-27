@@ -200,19 +200,7 @@ func executable() (string, error) {
 			return abs, nil
 		}
 	}
-	return brewLink(self), nil
-}
-
-// brewLink is the bin link for a binary inside a Homebrew cask, whose own
-// path has the version in it and goes away with the next upgrade. sudo's
-// PATH usually leaves Homebrew out, so $PATH alone doesn't find the link.
-func brewLink(self string) string {
-	if prefix, _, ok := strings.Cut(self, "/Caskroom/"); ok {
-		if link := filepath.Join(prefix, "bin", "ghsr"); sameFile(link, self) {
-			return link
-		}
-	}
-	return self
+	return self, nil
 }
 
 func sameFile(a, b string) bool {
@@ -467,7 +455,7 @@ restart refuse while jobs are running unless you pass --force. ghsr logs
 shows its output.
 
 A system unit needs a ghsr that only root (or the account the unit runs as)
-can change, such as one in /usr/local/bin. Homebrew's is for user services.`,
+can change, such as one in /usr/local/bin.`,
 	}
 
 	var inst serviceOpts

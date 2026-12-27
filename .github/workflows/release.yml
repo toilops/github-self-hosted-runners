@@ -42,8 +42,6 @@ jobs:
     # accepts v* tags. The signing identity cosign records is still
     # .../release.yml@refs/tags/<tag>, so verification is unchanged.
     environment: release
-    outputs:
-      cask: ${{ steps.cask.outputs.cask }}
     permissions:
       contents: write      # create the release and upload assets
       id-token: write      # OIDC token for cosign keyless signing (and attestations)
@@ -89,10 +87,6 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      # The Homebrew cask, base64, for the homebrew job below.
-      - id: cask
-        run: echo "cask=$(base64 -w0 dist/homebrew/Casks/ghsr.rb)" >> "$GITHUB_OUTPUT"
-
       # SLSA build provenance, verifiable with `gh attestation verify`.
       # GitHub only offers attestations on private repositories with
       # Enterprise Cloud, so this runs once the repository is public; the
@@ -104,35 +98,6 @@ jobs:
           subject-path: |
             dist/*.tar.gz
             dist/*_SHA256SUMS
-
-  # Put the cask in toilops/homebrew-tap. A job of its own, after the
-  # release: if the token has expired, the release, its provenance and the
-  # docs are complete, and re-running this job alone finishes it. Without
-  # the token it does nothing. See RELEASING.md, "Homebrew tap".
-  homebrew:
-    if: ${{ !contains(github.ref_name, '-') }}
-    needs: release
-    runs-on: ubuntu-latest
-    environment: homebrew-tap
-    permissions: {}
-    steps:
-      - name: Update the cask
-        env:
-          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-          CASK: ${{ needs.release.outputs.cask }}
-          TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          if [ -z "$GH_TOKEN" ]; then
-            echo "::notice::No HOMEBREW_TAP_TOKEN, so the Homebrew tap wasn't updated."
-            exit 0
-          fi
-          file=repos/toilops/homebrew-tap/contents/Casks/ghsr.rb
-          args=(-f "message=ghsr $TAG" -f "content=$CASK")
-          if sha=$(gh api "$file" --jq .sha 2>/dev/null); then
-            args+=(-f "sha=$sha")
-          fi
-          gh api -X PUT "$file" "${args[@]}" --jq .commit.html_url
 
   # Publish the documentation site for this release, only once the release
   # above was approved and published. Pre-releases (v0.2.0-rc.1) leave the

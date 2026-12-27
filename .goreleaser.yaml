@@ -52,30 +52,6 @@ signs:
 snapshot:
   version_template: "{{ incpatch .Version }}-next"
 
-# `brew install toilops/tap/ghsr`, on macOS and Linux. GoReleaser only
-# writes the cask to dist/: release.yml's homebrew job puts it in the tap,
-# so the tap's token is never in the job that signs. See RELEASING.md,
-# "Homebrew tap".
-homebrew_casks:
-  - name: ghsr
-    repository:
-      owner: toilops
-      name: homebrew-tap
-    skip_upload: true
-    homepage: https://toilops.github.io/github-self-hosted-runners/
-    description: Hardened, ephemeral GitHub Actions runners in Docker
-    # The binary isn't notarized by Apple, so macOS would refuse to run it.
-    # Homebrew has checked its SHA-256 by now.
-    hooks:
-      post:
-        install_steps: |
-          on_macos do
-            run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{ .StagedPath }}/ghsr"]
-          end
-    caveats: |
-      After an upgrade, restart the background service on the new version with:
-        ghsr service install
-
 changelog:
   sort: asc
   use: github

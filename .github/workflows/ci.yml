@@ -140,4 +140,3 @@ jobs:
           echo "$bin" >> "$GITHUB_PATH"
       - run: goreleaser check
       - run: goreleaser release --snapshot --clean --skip=publish,sign
-      - run: ruby -c dist/homebrew/Casks/ghsr.rb

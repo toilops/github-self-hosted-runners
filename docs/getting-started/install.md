@@ -25,24 +25,12 @@ curl --proto '=https' --tlsv1.2 -fsSL https://github.com/toilops/github-self-hos
   GHSR_VERSION=0.2.0 GHSR_INSTALL_DIR=~/.local/bin GHSR_REQUIRE_SIGNATURE=1 sh
 ```
 
-## Homebrew
-
-On macOS and Linux:
-
-```sh
-brew install toilops/tap/ghsr
-```
-
-Homebrew checks the download against the checksum in the tap. It doesn't
-check the cosign signature.
-
 !!! note "System services on Linux"
 
     A system service (`sudo ghsr service install`) needs a ghsr that only
-    root can change, or whoever can change it becomes root. Homebrew's
-    belongs to your user, as does one in `~/.local/bin`, so ghsr refuses
-    them there: use the install script with its default directory. Your own
-    user service can use any of them.
+    root can change, or whoever can change it becomes root. One in
+    `~/.local/bin` belongs to your user, so ghsr refuses it there: use the
+    script's default directory. Your own user service can use either.
 
 ## By hand
 
@@ -102,7 +90,7 @@ This builds from source; `ghsr version` then reports the module version.
 ## Upgrading
 
 `ghsr doctor` says when a newer release is out. Install it the same way as
-the first time (`brew upgrade ghsr` with Homebrew).
+the first time.
 
 If ghsr runs as a service, the old version keeps running until the service
 restarts, so run `ghsr service install` again afterwards. It restarts the

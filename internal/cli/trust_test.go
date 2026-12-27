@@ -105,22 +105,6 @@ func TestServiceBinaryReplaceable(t *testing.T) {
 	}
 }
 
-func TestBrewLink(t *testing.T) {
-	prefix := t.TempDir()
-	self := filepath.Join(prefix, "Caskroom", "ghsr", "0.2.0", "ghsr")
-	os.MkdirAll(filepath.Dir(self), 0o755)
-	os.WriteFile(self, nil, 0o755)
-	if got := brewLink(self); got != self {
-		t.Errorf("no link: %s", got)
-	}
-	link := filepath.Join(prefix, "bin", "ghsr")
-	os.Mkdir(filepath.Dir(link), 0o755)
-	os.Symlink(self, link)
-	if got := brewLink(self); got != link {
-		t.Errorf("got %s, want %s", got, link)
-	}
-}
-
 func TestReadSmall(t *testing.T) {
 	dir := t.TempDir()
 	file, pipe, link := filepath.Join(dir, "f"), filepath.Join(dir, "p"), filepath.Join(dir, "l")
