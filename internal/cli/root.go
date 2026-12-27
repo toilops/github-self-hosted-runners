@@ -238,11 +238,12 @@ func owner(configPath string) string {
 	return hex.EncodeToString(sum[:])[:12]
 }
 
-// rootStateDir is where ghsr up keeps its state when run as root.
-const rootStateDir = "/run/ghsr"
+// rootStateDir is where ghsr up keeps its state when run as root. Tests
+// replace it.
+var rootStateDir = "/run/ghsr"
 
-// homeStateDir is the default state directory of a user.
-func homeStateDir(home string) string { return filepath.Join(home, ".local", "state", "ghsr") }
+// userStateDir is the default state directory of a user.
+func userStateDir(home string) string { return filepath.Join(home, ".local", "state", "ghsr") }
 
 // stateDir is where this process keeps its lock: /run/ghsr for root, else
 // the user's state directory (a service running as that user uses the same
@@ -258,7 +259,7 @@ func stateDir() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return homeStateDir(home), nil
+	return userStateDir(home), nil
 }
 
 // lockPath is the lock file for this installation.

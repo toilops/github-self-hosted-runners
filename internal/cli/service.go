@@ -36,6 +36,8 @@ type host struct {
 	kill       func(pid int, sig syscall.Signal) error
 	// drainPoll is how often a drain is checked on.
 	drainPoll time.Duration
+	// drainReport is how often a waiting command says what it waits for.
+	drainReport time.Duration
 }
 
 func (a *app) hostInfo() (*host, error) {
@@ -49,7 +51,7 @@ func (a *app) hostInfo() (*host, error) {
 	return &host{
 		goos: runtime.GOOS, euid: os.Geteuid(), uid: os.Getuid(), user: cur,
 		lookup: user.Lookup, getenv: os.Getenv, executable: executable,
-		cmd: service.Exec{}, kill: syscall.Kill, drainPoll: time.Second,
+		cmd: service.Exec{}, kill: syscall.Kill, drainPoll: time.Second, drainReport: time.Minute,
 	}, nil
 }
 
@@ -506,6 +508,8 @@ first. ghsr logs shows its output.`,
 				if err != nil {
 					return err
 				}
+			} else if installDrain.drain {
+				fmt.Fprintln(a.out, "note: --drain had nothing to do: this doesn't restart a running service")
 			}
 			notes, err := m.Install(ctx, opts)
 			for _, n := range notes {

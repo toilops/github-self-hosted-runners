@@ -57,6 +57,9 @@ func (f *fakeGitHub) DeleteRunner(_ context.Context, _ string, id int64) error {
 	f.deleted = append(f.deleted, id)
 	return nil
 }
+func (f *fakeGitHub) DeleteIdleRunner(ctx context.Context, scope string, id int64) error {
+	return f.DeleteRunner(ctx, scope, id)
+}
 func (f *fakeGitHub) ListRunners(context.Context, string) ([]github.Runner, error) {
 	return f.runners, nil
 }

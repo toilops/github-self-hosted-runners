@@ -4,9 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/toilops/github-self-hosted-runners/internal/config"
 	"github.com/toilops/github-self-hosted-runners/internal/github"
 )
 
@@ -142,4 +146,69 @@ func TestDrainWithNothingRunning(t *testing.T) {
 			t.Error("paused pool resumed during a drain")
 		}
 	})
+}
+
+// GitHub answers 404 both for a runner that is gone and for a credential
+// that lost access. Only the first may stop a container. This uses the real
+// client, whose DeleteRunner ignores a 404.
+func TestDrainNotFound(t *testing.T) {
+	var lostAccess atomic.Bool
+	var deletes atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			deletes.Add(1)
+		}
+		if r.Method == http.MethodDelete || lostAccess.Load() {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		fmt.Fprint(w, `{"total_count": 1, "runners": [{"id": 7, "name": "other"}]}`)
+	}))
+	defer srv.Close()
+	client := github.NewClient(srv.URL, github.StaticToken("x"))
+
+	run := func(t *testing.T) (d *fakeDocker, drain chan struct{}, done chan error) {
+		d = &fakeDocker{finish: make(chan struct{})}
+		s, _ := newSupervisor(t, "runners: [{name: ui, repository: octo/ui, labels: [x]}]", nil, d)
+		s.GitHubFor = func(config.Runner) GitHub { return realRemoval{&fakeGitHub{}, client} }
+		drain, _, done = startRun(t, s)
+		waitFor(t, func() bool { return d.nRuns() == 1 })
+		return d, drain, done
+	}
+	t.Run("lost access keeps the job", func(t *testing.T) {
+		lostAccess.Store(true)
+		deletes.Store(0)
+		d, drain, done := run(t)
+		close(drain)
+		waitFor(t, func() bool { return deletes.Load() >= 3 })
+		select {
+		case <-done:
+			t.Fatal("the drain cancelled a job that may be running")
+		default:
+		}
+		close(d.finish)
+		waitDone(t, done)
+	})
+	t.Run("runner gone", func(t *testing.T) {
+		lostAccess.Store(false)
+		_, drain, done := run(t)
+		close(drain)
+		waitDone(t, done)
+	})
+}
+
+// realRemoval removes and lists runners through the real client.
+type realRemoval struct {
+	*fakeGitHub
+	c *github.Client
+}
+
+func (r realRemoval) DeleteRunner(ctx context.Context, scope string, id int64) error {
+	return r.c.DeleteRunner(ctx, scope, id)
+}
+func (r realRemoval) DeleteIdleRunner(ctx context.Context, scope string, id int64) error {
+	return r.c.DeleteIdleRunner(ctx, scope, id)
+}
+func (r realRemoval) ListRunners(ctx context.Context, scope string) ([]github.Runner, error) {
+	return r.c.ListRunners(ctx, scope)
 }
