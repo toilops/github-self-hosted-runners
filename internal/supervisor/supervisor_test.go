@@ -21,13 +21,16 @@ type fakeGitHub struct {
 	mu          sync.Mutex
 	public      bool
 	groupPublic bool
-	jitErrs     []error // returned in order before succeeding
-	requests    []github.JITRequest
-	scopes      []string
-	deleted     []int64
-	nextID      int64
-	runners     []github.Runner
-	jitPrefix   string
+	// visibilityErr fails RepoIsPrivate; checks counts its calls.
+	visibilityErr error
+	checks        int
+	jitErrs       []error // returned in order before succeeding
+	requests      []github.JITRequest
+	scopes        []string
+	deleted       []int64
+	nextID        int64
+	runners       []github.Runner
+	jitPrefix     string
 }
 
 func (f *fakeGitHub) GenerateJITConfig(_ context.Context, scope string, r github.JITRequest) (*github.JITRunner, error) {
@@ -66,7 +69,8 @@ func (f *fakeGitHub) RunnerGroupByID(_ context.Context, _ string, id int64) (*gi
 func (f *fakeGitHub) RepoIsPrivate(context.Context, string) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return !f.public, nil
+	f.checks++
+	return !f.public, f.visibilityErr
 }
 
 type fakeDocker struct {
@@ -220,6 +224,15 @@ func runUntil(t *testing.T, s *Supervisor, cond func() bool) error {
 	return <-done
 }
 
+func waitFor(t *testing.T, cond func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); !cond(); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out")
+		}
+	}
+}
+
 func TestJobsLoopAndCleanup(t *testing.T) {
 	gh := &fakeGitHub{}
 	// Job 1 succeeds (GitHub removes it), job 2 crashes, job 3 is stopped.
@@ -333,31 +346,104 @@ func TestPublicRefused(t *testing.T) {
 	}
 }
 
-func TestPoolStopsWhenItBecomesPublic(t *testing.T) {
+func TestPoolPausesWhilePublic(t *testing.T) {
 	gh := &fakeGitHub{}
 	d := &fakeDocker{} // runners wait for jobs until cancelled
 	s, _ := newSupervisor(t, "runners: [{name: ui, repository: octo/ui, labels: [x]}]", gh, d)
-	s.RecheckEvery = 20 * time.Millisecond
+	s.RecheckEvery = 5 * time.Millisecond
+	s.UpdateEvery = time.Hour // auto-update on, as by default
+	set := func(public bool, err error) {
+		gh.mu.Lock()
+		defer gh.mu.Unlock()
+		gh.public, gh.visibilityErr = public, err
+	}
+	// checks waits for n more visibility checks.
+	checks := func(n int) {
+		t.Helper()
+		gh.mu.Lock()
+		want := gh.checks + n
+		gh.mu.Unlock()
+		waitFor(t, func() bool { gh.mu.Lock(); defer gh.mu.Unlock(); return gh.checks >= want })
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan error, 1)
 	go func() { done <- s.Run(ctx) }()
-	for d.nRuns() == 0 {
-		time.Sleep(time.Millisecond)
+	waitFor(t, func() bool { return d.nRuns() == 1 })
+
+	set(true, nil)
+	waitFor(t, func() bool { gh.mu.Lock(); defer gh.mu.Unlock(); return len(gh.deleted) == 1 })
+	checks(3)
+	// Not knowing isn't the same as private.
+	set(false, errors.New("GitHub is down"))
+	checks(3)
+	if n := d.nRuns(); n != 1 {
+		t.Fatalf("%d runs while paused, want 1", n)
 	}
+
+	set(false, nil)
+	waitFor(t, func() bool { return d.nRuns() == 2 })
+	// An error while serving doesn't pause the pool.
+	set(false, errors.New("GitHub is down"))
+	checks(3)
 	gh.mu.Lock()
-	gh.public = true
-	gh.mu.Unlock()
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatal(err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("pool kept running after the repo went public")
-	}
 	if len(gh.deleted) != 1 {
-		t.Errorf("waiting runner not deregistered: %v", gh.deleted)
+		t.Errorf("a failed re-check stopped the pool: %v", gh.deleted)
+	}
+	gh.mu.Unlock()
+
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBadPoolDoesNotStopOthers(t *testing.T) {
+	bad, good := &fakeGitHub{public: true}, &fakeGitHub{}
+	d := &fakeDocker{}
+	s, _ := newSupervisor(t, "runners: [{name: bad, repository: octo/bad, labels: [x]}, {name: good, repository: octo/good, labels: [y]}]", good, d)
+	s.GitHubFor = func(r config.Runner) GitHub {
+		if r.Name == "bad" {
+			return bad
+		}
+		return good
+	}
+	s.RecheckEvery = 5 * time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- s.Run(ctx) }()
+
+	waitFor(t, func() bool { return d.nRuns() == 1 })
+	waitFor(t, func() bool { bad.mu.Lock(); defer bad.mu.Unlock(); return bad.checks >= 3 })
+	d.mu.Lock()
+	if len(d.runs) != 1 || d.runs[0].Name != "ghsr-good-1" {
+		t.Errorf("runs %+v", d.runs)
+	}
+	d.mu.Unlock()
+	// The firewall check used the pool that could start.
+	fw := s.Firewall.(*fakeFirewall)
+	fw.mu.Lock()
+	if fw.holders[0] != "ghsr-good-preflight" {
+		t.Errorf("holders %v", fw.holders)
+	}
+	fw.mu.Unlock()
+
+	bad.mu.Lock()
+	bad.public = false
+	bad.mu.Unlock()
+	waitFor(t, func() bool { return d.nRuns() == 2 })
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestNoPoolCanStart(t *testing.T) {
+	s, _ := newSupervisor(t, "runners: [{name: a, repository: octo/a, labels: [x]}, {name: b, repository: octo/b, labels: [y]}]", &fakeGitHub{public: true}, &fakeDocker{})
+	err := s.Run(context.Background())
+	if !errors.Is(err, ErrUnsafe) || !strings.Contains(err.Error(), "octo/a") || !strings.Contains(err.Error(), "octo/b") {
+		t.Fatalf("err = %v", err)
 	}
 }
 

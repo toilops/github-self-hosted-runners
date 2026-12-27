@@ -99,7 +99,8 @@ type pool struct {
 // allow_public.
 var ErrUnsafe = errors.New("unsafe to serve")
 
-// Run prepares every pool, then runs until ctx is cancelled. On return all
+// Run serves every pool until ctx is cancelled. A pool that can't be served
+// is paused and retried; Run fails if none can start. On return all
 // containers are stopped and their registrations removed.
 func (s *Supervisor) Run(ctx context.Context) error {
 	if s.Backoff == 0 {
@@ -121,28 +122,29 @@ func (s *Supervisor) Run(ctx context.Context) error {
 		return err
 	}
 
-	var pools []*pool
-	for _, r := range s.Config.Runners {
-		p, err := s.prepare(ctx, r)
-		if err != nil {
-			return fmt.Errorf("runner %q: %w", r.Name, err)
+	// One pool that can't start doesn't hold up the others: manage retries it.
+	pools := make([]*pool, len(s.Config.Runners))
+	errs := make([]error, len(s.Config.Runners))
+	var ready *pool
+	for i, r := range s.Config.Runners {
+		pools[i], errs[i] = s.prepare(ctx, r)
+		if errs[i] == nil && ready == nil {
+			ready = pools[i]
 		}
-		pools = append(pools, p)
 	}
-	if err := s.preflight(ctx, pools[0]); err != nil {
+	if ready == nil {
+		for i, r := range s.Config.Runners {
+			errs[i] = fmt.Errorf("runner %q: %w", r.Name, errs[i])
+		}
+		return errors.Join(errs...)
+	}
+	if err := s.preflight(ctx, ready); err != nil {
 		return err
 	}
 
 	var wg sync.WaitGroup
-	for _, p := range pools {
-		pctx, stop := context.WithCancel(ctx)
-		wg.Go(func() {
-			defer stop()
-			s.watch(pctx, p, stop)
-		})
-		for i := 1; i <= p.runner.Count; i++ {
-			wg.Go(func() { s.slot(pctx, p, i) })
-		}
+	for i, r := range s.Config.Runners {
+		wg.Go(func() { s.manage(ctx, r, pools[i], errs[i]) })
 	}
 	if every := s.updateInterval(); every > 0 {
 		wg.Go(func() { s.autoUpdate(ctx, every) })
@@ -259,31 +261,88 @@ func (s *Supervisor) checkSafe(ctx context.Context, p *pool) error {
 	return nil
 }
 
-// watch re-checks a pool's visibility every few minutes and stops the pool
-// (cancelling its runners) if it became public.
-func (s *Supervisor) watch(ctx context.Context, p *pool, stop context.CancelFunc) {
-	every := s.RecheckEvery
-	if every == 0 {
-		every = 5 * time.Minute
+// manage serves one pool until ctx is cancelled. While the pool can't be
+// served (p is nil and err says why, or it became public) it is paused, and
+// prepared again until that succeeds. Preparing includes the visibility
+// check, so an error there keeps the pool paused.
+func (s *Supervisor) manage(ctx context.Context, r config.Runner, p *pool, err error) {
+	log := s.Log.With("runner", r.Name)
+	failures := 0
+	for {
+		if err == nil {
+			failures = 0
+			err = s.serve(ctx, p)
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		failures++
+		wait := s.recheckEvery()
+		if !errors.Is(err, ErrUnsafe) {
+			wait = s.backoff(failures, err)
+		}
+		log.Error("runner pool paused: not taking jobs", "err", err, "retry_in", wait)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		}
+		if p, err = s.prepare(ctx, r); err == nil {
+			log.Info("runner pool resumed")
+		}
 	}
-	t := time.NewTicker(every)
+}
+
+// serve runs a pool's slots until ctx is cancelled or the pool becomes
+// unsafe, and returns once every slot has stopped.
+func (s *Supervisor) serve(ctx context.Context, p *pool) error {
+	ctx, stop := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	for i := 1; i <= p.runner.Count; i++ {
+		wg.Go(func() { s.slot(ctx, p, i) })
+	}
+	err := s.watch(ctx, p)
+	stop()
+	wg.Wait()
+	return err
+}
+
+func (s *Supervisor) recheckEvery() time.Duration {
+	if s.RecheckEvery > 0 {
+		return s.RecheckEvery
+	}
+	return 5 * time.Minute
+}
+
+// watch re-checks a pool's visibility every few minutes. It returns an
+// ErrUnsafe error once the pool became public, or nil when ctx is cancelled.
+func (s *Supervisor) watch(ctx context.Context, p *pool) error {
+	t := time.NewTicker(s.recheckEvery())
 	defer t.Stop()
 	for {
 		select {
 		case <-ctx.Done():
-			return
+			return nil
 		case <-t.C:
 		}
 		err := s.checkSafe(ctx, p)
 		if errors.Is(err, ErrUnsafe) {
 			s.Log.Error("stopping runner pool", "runner", p.runner.Name, "err", err)
-			stop()
-			return
+			return err
 		}
 		if err != nil && ctx.Err() == nil {
 			s.Log.Warn("could not re-check visibility", "runner", p.runner.Name, "err", err)
 		}
 	}
+}
+
+// backoff is how long to wait after the nth failure in a row, or as long as
+// GitHub asks when err is a rate limit.
+func (s *Supervisor) backoff(failures int, err error) time.Duration {
+	if d, ok := github.RateLimited(err); ok {
+		return min(d, time.Hour)
+	}
+	return min(s.Backoff*time.Duration(1<<min(failures-1, 5)), 5*time.Minute)
 }
 
 // removeOrphans deletes offline registrations of this pool left by a crash
@@ -343,10 +402,7 @@ func (s *Supervisor) slot(ctx context.Context, p *pool, n int) {
 			continue
 		}
 		failures++
-		wait := min(s.Backoff*time.Duration(1<<min(failures-1, 5)), 5*time.Minute)
-		if d, ok := github.RateLimited(err); ok {
-			wait = min(d, time.Hour)
-		}
+		wait := s.backoff(failures, err)
 		log.Error("runner failed", "err", err, "retry_in", wait)
 		select {
 		case <-ctx.Done():

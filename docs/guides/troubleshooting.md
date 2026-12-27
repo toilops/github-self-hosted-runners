@@ -27,8 +27,14 @@ has. Every ghsr runner has `self-hosted`, `linux` and its architecture
 show as online under *Settings → Actions → Runners* (`ghsr doctor` counts
 them too).
 
-**ghsr refuses to start a pool: public repository.** The repository is
-public, or the organization runner group allows public repositories. See
+**A runner pool is paused.** ghsr can't serve that pool, so it keeps the
+others running and retries: every five minutes for a public repository or
+runner group, sooner for other errors. `ghsr status` and `ghsr doctor` say
+why, and the log repeats the reason at each retry. If no pool can start,
+`ghsr up` exits with an error instead.
+
+**A pool is paused: public repository.** The repository is public, or the
+organization runner group allows public repositories. See
 [Public repositories](configuration.md#public-repositories).
 
 **The firewall can't be enforced.** ghsr checks the per-job rules load

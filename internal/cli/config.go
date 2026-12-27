@@ -259,10 +259,16 @@ func verifyRunner(ctx context.Context, gh *github.Client, r config.Runner) error
 			return fmt.Errorf("runner %q: %w", r.Name, err)
 		}
 		if g.AllowsPublicRepositories && !r.AllowPublic {
-			return fmt.Errorf("runner %q: runner group %q allows public repositories; ghsr up will refuse it unless you turn that off or set allow_public: true", r.Name, g.Name)
+			return fmt.Errorf("runner %q: runner group %q allows public repositories; ghsr won't serve it unless you turn that off or set allow_public: true", r.Name, g.Name)
 		}
-	} else if private, err := gh.RepoIsPrivate(ctx, r.Repository); err == nil && !private && !r.AllowPublic {
-		return fmt.Errorf("runner %q: %s is public; ghsr up will refuse it unless allow_public: true", r.Name, r.Repository)
+	} else if !r.AllowPublic {
+		private, err := gh.RepoIsPrivate(ctx, r.Repository)
+		if err != nil {
+			return fmt.Errorf("runner %q: checking %s: %w", r.Name, r.Repository, err)
+		}
+		if !private {
+			return fmt.Errorf("runner %q: %s is public; ghsr won't serve it until it is private, unless allow_public: true", r.Name, r.Repository)
+		}
 	}
 	return nil
 }
