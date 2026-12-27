@@ -197,17 +197,11 @@ func (a *app) writeStarter(o initOpts) error {
 		return usageError{errors.New("--app-id needs --installation-id and one of --key or --key-secret")}
 	}
 	if o.name == "" {
-		o.name = o.org
-		if o.repo != "" {
-			o.name = o.repo[strings.Index(o.repo, "/")+1:]
-		}
-		o.name = strings.ToLower(o.name)
+		o.name = defaultPoolName(o.repo, o.org)
 	}
 	var labels []string
-	for _, l := range strings.Split(o.labels, ",") {
-		if l = strings.TrimSpace(l); l != "" {
-			labels = append(labels, yamlQuote(l))
-		}
+	for _, l := range splitLabels(o.labels) {
+		labels = append(labels, yamlQuote(l))
 	}
 	if len(labels) == 0 {
 		labels = []string{yamlQuote(o.name)}
@@ -239,7 +233,7 @@ func (a *app) writeStarter(o initOpts) error {
 		return usageError{err}
 	}
 	if _, err := os.Stat(a.configPath); err == nil && !o.force {
-		return fmt.Errorf("%s already exists (use --force to overwrite)", a.configPath)
+		return fmt.Errorf("%s already exists; to add a runner pool to it use ghsr runner add, or pass --force to overwrite it", a.configPath)
 	}
 	if err := os.MkdirAll(filepath.Dir(a.configPath), 0o700); err != nil {
 		return err

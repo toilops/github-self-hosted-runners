@@ -76,8 +76,16 @@ jobs:
 
 ## Serving another account too
 
-One App can serve several accounts. Install it on the other account and
-give that pool its own `installation_id`:
+One App can serve several accounts. A private App, which is what `ghsr init`
+creates, can only be installed on the account that owns it, so first make it
+public in its settings (*Advanced*). Install it on the other account, then:
+
+```sh
+ghsr runner add --repo you/side-project --labels side-project
+```
+
+ghsr looks up that account's installation and gives the pool its own
+`installation_id`:
 
 ```yaml
 runners:

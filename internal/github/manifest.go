@@ -110,6 +110,9 @@ type Installation struct {
 		Type  string `json:"type"`
 	} `json:"account"`
 	RepositorySelection string `json:"repository_selection"`
+	// HTMLURL is the installation's settings page: repository access and
+	// permissions.
+	HTMLURL string `json:"html_url"`
 }
 
 // Installations lists the App's installations (with its JWT).
