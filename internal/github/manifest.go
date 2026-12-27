@@ -59,6 +59,16 @@ func ManifestPostURL(webURL, org, state string) string {
 	return u + "?state=" + url.QueryEscape(state)
 }
 
+// AppPermissionsURL is the page where the App's owner changes which
+// permissions it asks for.
+func AppPermissionsURL(webURL string, app *App) string {
+	u := strings.TrimRight(webURL, "/")
+	if app.Owner.Type == "Organization" {
+		u += "/organizations/" + url.PathEscape(app.Owner.Login)
+	}
+	return u + "/settings/apps/" + url.PathEscape(app.Slug) + "/permissions"
+}
+
 // AppCredentials is a newly created App and its private key.
 type AppCredentials struct {
 	ID      int64  `json:"id"`
@@ -113,6 +123,8 @@ type Installation struct {
 	// HTMLURL is the installation's settings page: repository access and
 	// permissions.
 	HTMLURL string `json:"html_url"`
+	// Permissions are the ones the account has accepted.
+	Permissions map[string]string `json:"permissions"`
 }
 
 // Installations lists the App's installations (with its JWT).
@@ -122,8 +134,14 @@ func (s *AppTokenSource) Installations(ctx context.Context) ([]Installation, err
 		return nil, err
 	}
 	var out []Installation
-	if err := s.client.doWith(ctx, jwt, http.MethodGet, "/app/installations?per_page=100", nil, &out); err != nil {
-		return nil, err
+	for page := 1; ; page++ {
+		var list []Installation
+		if err := s.client.doWith(ctx, jwt, http.MethodGet, fmt.Sprintf("/app/installations?per_page=100&page=%d", page), nil, &list); err != nil {
+			return nil, err
+		}
+		out = append(out, list...)
+		if len(list) < 100 {
+			return out, nil
+		}
 	}
-	return out, nil
 }

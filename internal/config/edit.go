@@ -44,6 +44,11 @@ func AddRunner(data []byte, r Runner) ([]byte, error) {
 	for line := range strings.Lines(block) {
 		add = append(add, strings.Repeat(" ", l.dash)+line)
 	}
+	if strings.HasSuffix(l.lines[0], "\r\n") {
+		for i := range add {
+			add[i] = strings.TrimSuffix(add[i], "\n") + "\r\n"
+		}
+	}
 	out := []byte(strings.Join(slices.Insert(slices.Clone(l.lines), end, add...), ""))
 
 	after, err := Parse(out)
@@ -58,7 +63,8 @@ func AddRunner(data []byte, r Runner) ([]byte, error) {
 }
 
 // RemoveRunner returns the config file data without the pool called name,
-// and the lines it removed: the pool and the comment directly above it.
+// and the lines it removed: the pool and the comment directly above it. The
+// comment above the first pool stays, since it may be about the whole list.
 func RemoveRunner(data []byte, name string) (out, removed []byte, err error) {
 	before, err := Parse(data)
 	if err != nil {
@@ -75,10 +81,13 @@ func RemoveRunner(data []byte, name string) (out, removed []byte, err error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	start, end := l.head(l.starts[i]), l.contentEnd(l.starts[i])
+	start, end := l.starts[i], l.contentEnd(l.starts[i])
+	if i > 0 {
+		start = l.head(start)
+	}
 	removed = []byte(strings.Join(l.lines[start:end], ""))
 	// Don't leave two blank lines where the pool was, or any at the end.
-	for end < len(l.lines) && blank(l.lines[end]) && (i == 0 || blank(l.lines[start-1])) {
+	for end < len(l.lines) && blank(l.lines[end]) && (blank(l.lines[start-1]) || i == 0 && !isComment(l.lines[start-1])) {
 		end++
 	}
 	for end == len(l.lines) && blank(l.lines[start-1]) {

@@ -76,9 +76,28 @@ jobs:
 
 ## Serving another account too
 
-One App can serve several accounts. A private App, which is what `ghsr init`
-creates, can only be installed on the account that owns it, so first make it
-public in its settings (*Advanced*). Install it on the other account, then:
+The simplest way is a second App with its own config, run as a second
+service. Each App stays private and keeps only the permission it needs:
+
+```sh
+ghsr -c ~/.config/ghsr/side-project.yaml init --repo you/side-project
+ghsr -c ~/.config/ghsr/side-project.yaml service install --name side-project
+```
+
+One App can also serve both, with some setup on GitHub first:
+
+1. In the App's settings, under *Permissions*, add what the new pool needs. The
+   App above only has **Self-hosted runners** for organizations; a repository
+   pool needs *Repository permissions* → **Administration**: *Read and write*,
+   which also allows changing the repository's settings. Accounts that already
+   have the App must accept the new permission.
+2. Under *Advanced*, make the App public. A private App can only be installed on
+   the account that owns it. Anyone on GitHub can install a public one; ghsr
+   only uses the installations in its config, but your key then works for
+   those accounts too.
+3. Install the App on the other account, choosing the repository.
+
+Then add the pool:
 
 ```sh
 ghsr runner add --repo you/side-project --labels side-project

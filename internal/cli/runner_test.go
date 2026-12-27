@@ -20,10 +20,11 @@ func poolGitHub(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	switch p := r.URL.Path; {
 	case p == "/app/installations":
-		fmt.Fprint(w, `[{"id":1,"account":{"login":"You"},"html_url":"https://github.example/settings/installations/1"},
+		fmt.Fprint(w, `[{"id":1,"account":{"login":"You"},"html_url":"https://github.example/settings/installations/1",
+				"permissions":{"administration":"write","metadata":"read"}},
 			{"id":2,"account":{"login":"other"},"html_url":"https://github.example/settings/installations/2"}]`)
 	case p == "/app":
-		fmt.Fprint(w, `{"id":42,"slug":"my-ghsr","name":"My ghsr","owner":{"login":"you"}}`)
+		fmt.Fprint(w, `{"id":42,"slug":"my-ghsr","name":"My ghsr","owner":{"login":"you","type":"User"}}`)
 	case strings.HasSuffix(p, "/access_tokens"):
 		fmt.Fprintf(w, `{"token":"t","expires_at":%q}`, time.Now().Add(time.Hour).Format(time.RFC3339))
 	case strings.HasPrefix(p, "/repos/you/hidden"):
@@ -129,6 +130,7 @@ func TestRunnerRefusals(t *testing.T) {
 		"no access":         {[]string{"add", "--repo", "you/hidden"}, "https://github.example/settings/installations/1"},
 		"no access, by id":  {[]string{"add", "--repo", "you/hidden", "--installation-id", "2"}, "https://github.example/settings/installations/2"},
 		"not installed":     {[]string{"add", "--repo", "stranger/api"}, "/apps/my-ghsr/installations/new"},
+		"no permission":     {[]string{"add", "--org", "you"}, "/settings/apps/my-ghsr/permissions"},
 		"public":            {[]string{"add", "--repo", "you/open"}, "is public"},
 		"unknown group":     {[]string{"add", "--org", "other"}, "Default"},
 		"remove unknown":    {[]string{"remove", "nope"}, "it has: app"},
@@ -137,6 +139,9 @@ func TestRunnerRefusals(t *testing.T) {
 		out, err := ghsr(tc.args...)
 		if err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: err %v, want %q\n%s", name, err, tc.want, out)
+		}
+		if err != nil && strings.Contains(err.Error(), "--no-check") {
+			t.Errorf("%s: suggests adding a pool that can't work: %v", name, err)
 		}
 		if name == "public" && err != nil && strings.Contains(err.Error(), "installations") {
 			t.Errorf("a public repository isn't an access problem: %v", err)
@@ -153,8 +158,14 @@ func TestRunnerRefusals(t *testing.T) {
 func TestRunnerAddNoCheck(t *testing.T) {
 	cfg, ghsr := poolEnv(t)
 	os.Remove(filepath.Join(filepath.Dir(cfg), "app.pem")) // unreadable credential
-	if _, err := ghsr("add", "--repo", "other/api"); err == nil {
-		t.Error("added without a credential")
+	if _, err := ghsr("add", "--repo", "other/api"); err == nil || !strings.Contains(err.Error(), "--no-check") {
+		t.Errorf("without a credential: %v", err)
+	}
+	if out, err := ghsr("add", "--repo", "third/x", "--no-check"); err != nil || !strings.Contains(out, "needs its own installation_id") {
+		t.Errorf("another account: %v\n%s", err, out)
+	}
+	if _, err := ghsr("remove", "x"); err != nil {
+		t.Fatal(err)
 	}
 	out, err := ghsr("add", "--repo", "other/api", "--installation-id", "2", "--no-check")
 	if err != nil || !strings.Contains(out, "ghsr config check") {
@@ -162,6 +173,13 @@ func TestRunnerAddNoCheck(t *testing.T) {
 	}
 	if c, _ := config.Load(cfg); c.Runners[1].InstallationID != 2 {
 		t.Errorf("runner %+v", c.Runners[1])
+	}
+	out, err = ghsr("add", "--repo", "Other/web", "--no-check")
+	if err != nil || strings.Contains(out, "warning") {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if c, _ := config.Load(cfg); c.Runners[2].InstallationID != 2 {
+		t.Errorf("same account, different installation: %+v", c.Runners[2])
 	}
 }
 
@@ -173,5 +191,39 @@ func TestReplaceConfigKeepsConcurrentEdit(t *testing.T) {
 	}
 	if data, _ := os.ReadFile(cfg); string(data) != "edited" {
 		t.Errorf("config: %s", data)
+	}
+}
+
+// A pool removed from the config is still served until the restart, so its
+// running job must still hold the restart back.
+func TestRestartGuardsRemovedPool(t *testing.T) {
+	e := newTestEnv(t)
+	e.host.sleep = func(time.Duration) {}
+	os.WriteFile(e.cfg, []byte("auth: {token: {file: token}}\napi_url: https://127.0.0.1:1\nrunners:\n  - {name: app, repository: o/r, labels: [x]}\n  - {name: busy, repository: o/busy, labels: [y]}\n"), 0o600)
+	docker := filepath.Join(e.dir, "docker")
+	fake := func(process string) {
+		os.WriteFile(docker, []byte(`#!/bin/sh
+case "$1" in
+ps) echo abc ;;
+inspect) echo '{"Name":"/ghsr-busy-1","State":{"Status":"running"},"Config":{"Labels":{"dev.ghsr.owner":"`+owner(e.cfg)+`","dev.ghsr.role":"job","dev.ghsr.runner":"busy","dev.ghsr.scope":"repos/o/busy"}}}' ;;
+top) echo "`+process+`" ;;
+esac
+`), 0o755)
+	}
+	fake("/home/runner/bin/Runner.Worker spawnclient 1 2")
+	t.Setenv("GHSR_DOCKER", docker)
+	if err := e.run(t, "-c", e.cfg, "service", "install"); err != nil {
+		t.Fatalf("%v\n%s", err, e.out)
+	}
+	e.rec.active = true
+	if err := e.run(t, "-c", e.cfg, "runner", "remove", "busy"); err != nil || !strings.Contains(e.out.String(), "ghsr service restart") {
+		t.Fatalf("%v\n%s", err, e.out)
+	}
+	if err := e.run(t, "service", "restart"); err == nil || !strings.Contains(err.Error(), "1 job(s) are running") {
+		t.Errorf("restart with a busy removed pool: %v\n%s", err, e.out)
+	}
+	fake("/home/runner/bin/Runner.Listener run")
+	if err := e.run(t, "service", "restart"); err != nil {
+		t.Errorf("restart with an idle removed pool: %v", err)
 	}
 }

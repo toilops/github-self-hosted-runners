@@ -312,3 +312,21 @@ func TestAppAndClockSkew(t *testing.T) {
 		t.Errorf("skew %s, want about 90s", skew)
 	}
 }
+
+func TestInstallationsReadsEveryPage(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := 100
+		if r.URL.Query().Get("page") == "2" {
+			n = 1
+		}
+		list := make([]Installation, n)
+		list[n-1].ID = int64(n)
+		json.NewEncoder(w).Encode(list)
+	}))
+	defer srv.Close()
+	k, _ := rsa.GenerateKey(rand.Reader, 2048)
+	src := &AppTokenSource{client: NewClient(srv.URL, nil), key: k, now: time.Now}
+	if list, err := src.Installations(context.Background()); err != nil || len(list) != 101 || list[100].ID != 1 {
+		t.Errorf("%d installations, %v", len(list), err)
+	}
+}

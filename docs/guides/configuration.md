@@ -50,12 +50,16 @@ ghsr runner remove api
 `add` uses the credential already in the config. Before it writes anything it
 checks that the credential can manage runners there. With a GitHub App it also
 looks up the App's installation on that account, and prints the link to fix it
-if the App isn't installed or can't reach the repository. `--no-check` skips
-all of that.
+if the App isn't installed or lacks access. `--no-check` skips all of that, for
+when GitHub can't be reached or you can't read the credential.
 
 Only the pool's own lines change; your comments and layout stay. New pools get
 the default resource limits. A running ghsr picks the change up when it
-restarts (`ghsr service restart`).
+restarts (`ghsr service restart`, which refuses while jobs are running,
+including in a pool you just removed).
+
+Run these as the account that owns the config. For a service with a dedicated
+account that is, for example, `sudo -u ghsr ghsr runner add --repo you/api`.
 
 ## Public repositories
 

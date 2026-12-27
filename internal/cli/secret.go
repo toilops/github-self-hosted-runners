@@ -258,15 +258,21 @@ func rewriteConfigRef(configPath, file, ref string) (bool, error) {
 	return true, nil
 }
 
-// keepOwner gives f the owner fi has. Under sudo the new file would be
-// root's, and a service running as the original owner couldn't read its
-// config any more.
+// keepOwner gives f the owner and group fi has. Under sudo the new file
+// would be root's, and a service running as the original owner, or reading
+// the file through its group, couldn't read its config any more.
 func keepOwner(f *os.File, fi os.FileInfo) error {
 	st, ok := fi.Sys().(*syscall.Stat_t)
-	if !ok || os.Geteuid() != 0 {
+	if !ok {
 		return nil
 	}
-	return f.Chown(int(st.Uid), int(st.Gid))
+	if os.Geteuid() == 0 {
+		return f.Chown(int(st.Uid), int(st.Gid))
+	}
+	if err := f.Chown(-1, int(st.Gid)); err != nil && fi.Mode().Perm()&0o040 != 0 {
+		return fmt.Errorf("not writing %s: its group can read it, and you can't give the new file that group (%w); run this as a member of the group, or as root", fi.Name(), err)
+	}
+	return nil
 }
 
 func canonical(p string) (string, error) {

@@ -23,9 +23,14 @@ func TestAddRunner(t *testing.T) {
 			"runners:\n  -\n    name: app\n    repository: you/app\n    labels: [app]\n    # allow_public: false\n", indented,
 			"\n  # - name: old\n  #   repository: you/old\n\nnetwork:\n    firewall:   true\n",
 		},
+		"CRLF":         {"runners:\r\n- {name: app, repository: you/app, labels: [app]}\r\n", strings.ReplaceAll(pool, "\n", "\r\n"), "image: {auto_update: weekly}\r\n"},
 		"document end": {"runners:\n- {name: app, repository: you/app, labels: [app]}\n", pool, "...\n"},
 	} {
 		t.Run(name, func(t *testing.T) {
+			editAuth := editAuth
+			if name == "CRLF" {
+				editAuth = strings.ReplaceAll(editAuth, "\n", "\r\n")
+			}
 			got, err := AddRunner([]byte(editAuth+tc.before+tc.after), newPool)
 			if err != nil {
 				t.Fatal(err)
@@ -59,11 +64,13 @@ func TestRemoveRunner(t *testing.T) {
 	)
 	head := editAuth + "runners:\n"
 	for name, tc := range map[string]struct{ before, pool, removed, after string }{
-		"first":        {head + first + "\n" + second + tail, "a", first, head + second + tail},
-		"middle":       {head + first + "\n" + second + "\n" + third + tail, "b", second, head + first + "\n" + third + tail},
-		"last":         {head + first + "\n" + second + tail, "b", second, head + first + tail},
-		"last in file": {head + first + "\n" + second, "b", second, head + first},
-		"no blanks":    {head + first + second + third, "b", second, head + first + third},
+		// The comment above the first pool may be about the whole list.
+		"first":             {head + first + "\n" + second + tail, "a", strings.TrimPrefix(first, "  # First.\n"), head + "  # First.\n\n" + second + tail},
+		"first, no comment": {head + third + "\n" + second, "c", third, head + second},
+		"middle":            {head + first + "\n" + second + "\n" + third + tail, "b", second, head + first + "\n" + third + tail},
+		"last":              {head + first + "\n" + second + tail, "b", second, head + first + tail},
+		"last in file":      {head + first + "\n" + second, "b", second, head + first},
+		"no blanks":         {head + first + second + third, "b", second, head + first + third},
 	} {
 		t.Run(name, func(t *testing.T) {
 			out, removed, err := RemoveRunner([]byte(tc.before), tc.pool)
