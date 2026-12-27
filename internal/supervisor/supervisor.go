@@ -74,6 +74,11 @@ type Supervisor struct {
 	Log       *slog.Logger
 	JobOutput io.Writer // each container's output, prefixed by its name
 
+	// Drain, when closed, makes Run finish up without cancelling anything:
+	// it registers no new runners, removes idle ones, and returns once the
+	// busy ones finish their job. Nil means never.
+	Drain <-chan struct{}
+
 	// Version is the runner version to make sure is built at startup.
 	Version string
 	// Backoff after a failed job start. Tests shorten it.
@@ -81,6 +86,9 @@ type Supervisor struct {
 	// UpdateEvery and RecheckEvery override the timers (tests).
 	UpdateEvery  time.Duration
 	RecheckEvery time.Duration
+	// ReleaseRetry is the first wait between attempts to remove an idle
+	// runner while draining (tests).
+	ReleaseRetry time.Duration
 }
 
 // NetworkName is the Docker network for a runner pool.
@@ -99,26 +107,48 @@ type pool struct {
 // allow_public.
 var ErrUnsafe = errors.New("unsafe to serve")
 
-// Run serves every pool until ctx is cancelled. A pool that can't be served
-// is paused and retried; Run fails if none can start. On return all
-// containers are stopped and their registrations removed.
+// Run serves every pool until ctx is cancelled, which cancels running jobs,
+// or until a drain (see Drain) has finished. A pool that can't be served is
+// paused and retried; Run fails if none can start. On return all containers
+// are stopped and their registrations removed.
 func (s *Supervisor) Run(ctx context.Context) error {
+	// accept covers work that only matters while new jobs are wanted: it
+	// ends when a drain starts, while ctx keeps running jobs alive.
+	accept, stopAccepting := context.WithCancel(ctx)
+	defer stopAccepting()
+	go func() {
+		select {
+		case <-s.Drain:
+			stopAccepting()
+		case <-accept.Done():
+		}
+	}()
+	err := s.run(ctx, accept)
+	if err != nil && accept.Err() != nil && ctx.Err() == nil {
+		// The drain interrupted startup: there was nothing to finish.
+		s.Log.Debug("startup interrupted by a drain", "err", err)
+		return nil
+	}
+	return err
+}
+
+func (s *Supervisor) run(ctx, accept context.Context) error {
 	if s.Backoff == 0 {
 		s.Backoff = 10 * time.Second
 	}
-	if err := s.cleanLeftovers(ctx); err != nil {
+	if err := s.cleanLeftovers(accept); err != nil {
 		return err
 	}
 	if s.Version != "" {
-		if _, err := s.Images.Ensure(ctx, s.Version); err != nil {
-			cur, cerr := s.Images.CurrentVersion(ctx)
+		if _, err := s.Images.Ensure(accept, s.Version); err != nil {
+			cur, cerr := s.Images.CurrentVersion(accept)
 			if cerr != nil || cur == "" {
 				return err
 			}
 			s.Log.Error("building the runner image failed; keeping the current one", "current", cur, "wanted", s.Version, "err", err)
 		}
 	}
-	if _, err := s.Images.Resolve(ctx); err != nil {
+	if _, err := s.Images.Resolve(accept); err != nil {
 		return err
 	}
 
@@ -127,7 +157,7 @@ func (s *Supervisor) Run(ctx context.Context) error {
 	errs := make([]error, len(s.Config.Runners))
 	var ready *pool
 	for i, r := range s.Config.Runners {
-		pools[i], errs[i] = s.prepare(ctx, r)
+		pools[i], errs[i] = s.prepare(accept, r)
 		if errs[i] == nil && ready == nil {
 			ready = pools[i]
 		}
@@ -138,16 +168,16 @@ func (s *Supervisor) Run(ctx context.Context) error {
 		}
 		return errors.Join(errs...)
 	}
-	if err := s.preflight(ctx, ready); err != nil {
+	if err := s.preflight(accept, ready); err != nil {
 		return err
 	}
 
 	var wg sync.WaitGroup
 	for i, r := range s.Config.Runners {
-		wg.Go(func() { s.manage(ctx, r, pools[i], errs[i]) })
+		wg.Go(func() { s.manage(ctx, accept, r, pools[i], errs[i]) })
 	}
 	if every := s.updateInterval(); every > 0 {
-		wg.Go(func() { s.autoUpdate(ctx, every) })
+		wg.Go(func() { s.autoUpdate(accept, every) })
 	}
 	wg.Wait()
 	return nil
@@ -261,19 +291,20 @@ func (s *Supervisor) checkSafe(ctx context.Context, p *pool) error {
 	return nil
 }
 
-// manage serves one pool until ctx is cancelled. While the pool can't be
+// manage serves one pool until ctx is cancelled or accept ends and its jobs
+// have finished. While the pool can't be
 // served (p is nil and err says why, or it became public) it is paused, and
 // prepared again until that succeeds. Preparing includes the visibility
 // check, so an error there keeps the pool paused.
-func (s *Supervisor) manage(ctx context.Context, r config.Runner, p *pool, err error) {
+func (s *Supervisor) manage(ctx, accept context.Context, r config.Runner, p *pool, err error) {
 	log := s.Log.With("runner", r.Name)
 	failures := 0
 	for {
 		if err == nil {
 			failures = 0
-			err = s.serve(ctx, p)
+			err = s.serve(ctx, accept, p)
 		}
-		if ctx.Err() != nil {
+		if accept.Err() != nil {
 			return
 		}
 		failures++
@@ -283,24 +314,31 @@ func (s *Supervisor) manage(ctx context.Context, r config.Runner, p *pool, err e
 		}
 		log.Error("runner pool paused: not taking jobs", "err", err, "retry_in", wait)
 		select {
-		case <-ctx.Done():
+		case <-accept.Done():
 			return
 		case <-time.After(wait):
 		}
-		if p, err = s.prepare(ctx, r); err == nil {
+		if p, err = s.prepare(accept, r); err == nil {
 			log.Info("runner pool resumed")
 		}
 	}
 }
 
-// serve runs a pool's slots until ctx is cancelled or the pool becomes
-// unsafe, and returns once every slot has stopped.
-func (s *Supervisor) serve(ctx context.Context, p *pool) error {
+// serve runs a pool's slots until ctx is cancelled, the pool becomes unsafe
+// or draining ends, and returns once every slot has stopped. The visibility
+// check goes on while jobs finish during a drain.
+func (s *Supervisor) serve(ctx, draining context.Context, p *pool) error {
 	ctx, stop := context.WithCancel(ctx)
+	accept, stopAccepting := context.WithCancel(ctx)
+	defer context.AfterFunc(draining, stopAccepting)()
 	var wg sync.WaitGroup
 	for i := 1; i <= p.runner.Count; i++ {
-		wg.Go(func() { s.slot(ctx, p, i) })
+		wg.Go(func() { s.slot(ctx, accept, p, i) })
 	}
+	go func() {
+		wg.Wait()
+		stop() // the slots are done, so there is nothing left to watch
+	}()
 	err := s.watch(ctx, p)
 	stop()
 	wg.Wait()
@@ -387,13 +425,14 @@ func (s *Supervisor) labels(p *pool, role string) map[string]string {
 	}
 }
 
-// slot runs one runner after another until ctx is cancelled.
-func (s *Supervisor) slot(ctx context.Context, p *pool, n int) {
+// slot runs one runner after another until accept, which is derived from
+// ctx, ends.
+func (s *Supervisor) slot(ctx, accept context.Context, p *pool, n int) {
 	container := fmt.Sprintf("ghsr-%s-%d", p.runner.Name, n)
 	log := s.Log.With("runner", p.runner.Name, "slot", n)
 	failures := 0
-	for ctx.Err() == nil {
-		err := s.once(ctx, p, container, log)
+	for accept.Err() == nil {
+		err := s.once(ctx, accept, p, container, log)
 		if ctx.Err() != nil {
 			return
 		}
@@ -401,19 +440,24 @@ func (s *Supervisor) slot(ctx context.Context, p *pool, n int) {
 			failures = 0
 			continue
 		}
+		if accept.Err() != nil {
+			log.Error("runner failed", "err", err)
+			return
+		}
 		failures++
 		wait := s.backoff(failures, err)
 		log.Error("runner failed", "err", err, "retry_in", wait)
 		select {
-		case <-ctx.Done():
+		case <-accept.Done():
 			return
 		case <-time.After(wait):
 		}
 	}
 }
 
-// once registers one runner and runs one container to completion.
-func (s *Supervisor) once(ctx context.Context, p *pool, container string, log *slog.Logger) error {
+// once registers one runner and runs one container to completion. If accept
+// ends first, an idle runner is removed and a busy one finishes its job.
+func (s *Supervisor) once(ctx, accept context.Context, p *pool, container string, log *slog.Logger) error {
 	img, err := s.Images.Resolve(ctx)
 	if err != nil {
 		return err
@@ -428,7 +472,10 @@ func (s *Supervisor) once(ctx context.Context, p *pool, container string, log *s
 		jobNet = n
 	}
 
-	reg, err := s.register(ctx, p)
+	if accept.Err() != nil {
+		return nil
+	}
+	reg, err := s.register(ctx, accept, p)
 	if err != nil {
 		return err
 	}
@@ -451,12 +498,25 @@ func (s *Supervisor) once(ctx context.Context, p *pool, container string, log *s
 		MaxDuration: res.MaxJob(),
 	}
 	out := &prefixWriter{w: s.JobOutput, prefix: container + " | "}
-	result, runErr := s.Docker.Run(ctx, spec, out)
+	// jobCtx also ends when a drain has removed this runner while idle.
+	jobCtx, stopJob := context.WithCancel(ctx)
+	defer stopJob()
+	released := make(chan bool, 1)
+	go func() {
+		ok := s.releaseIdle(jobCtx, accept, p, reg.ID, log)
+		if ok {
+			stopJob()
+		}
+		released <- ok
+	}()
+	result, runErr := s.Docker.Run(jobCtx, spec, out)
 	out.Flush()
+	stopJob()
+	wasIdle := <-released
 
 	// A clean exit means the job ran and GitHub removed the ephemeral
 	// registration. Anything else (a crash, a stop, a timeout) may leave it.
-	if result.ExitCode != 0 || runErr != nil || result.TimedOut || ctx.Err() != nil {
+	if !wasIdle && (result.ExitCode != 0 || runErr != nil || result.TimedOut || ctx.Err() != nil) {
 		dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		if err := p.gh.DeleteRunner(dctx, p.runner.Scope(), reg.ID); err != nil && !github.IsStatus(err, http.StatusUnprocessableEntity) {
 			log.Warn("could not remove runner registration", "id", reg.ID, "err", err)
@@ -466,6 +526,9 @@ func (s *Supervisor) once(ctx context.Context, p *pool, container string, log *s
 	switch {
 	case runErr != nil:
 		return fmt.Errorf("container: %w", runErr)
+	case wasIdle:
+		log.Info("removed idle runner", "id", reg.ID)
+		return nil
 	case ctx.Err() != nil:
 		log.Info("stopped", "id", reg.ID)
 		return nil
@@ -478,11 +541,53 @@ func (s *Supervisor) once(ctx context.Context, p *pool, container string, log *s
 	return nil
 }
 
+// releaseIdle waits for a drain, then deletes the runner's registration and
+// reports whether it did, so its container can be stopped. GitHub decides:
+// it refuses (422) to delete a runner that has a job, so a job assigned
+// just as the drain starts is never lost. Until GitHub answers, the runner
+// is assumed busy. It returns false when ctx ends (the container exited, or
+// a stop).
+func (s *Supervisor) releaseIdle(ctx, accept context.Context, p *pool, id int64, log *slog.Logger) bool {
+	select {
+	case <-ctx.Done():
+		return false
+	case <-accept.Done():
+	}
+	wait := s.ReleaseRetry
+	if wait == 0 {
+		wait = 2 * time.Second
+	}
+	for ctx.Err() == nil {
+		err := p.gh.DeleteRunner(ctx, p.runner.Scope(), id)
+		if err == nil {
+			return true
+		}
+		if github.IsStatus(err, http.StatusUnprocessableEntity) {
+			log.Info("waiting for a running job to finish", "id", id)
+			return false
+		}
+		if ctx.Err() != nil {
+			return false
+		}
+		next := wait
+		if d, ok := github.RateLimited(err); ok {
+			next = d
+		}
+		log.Warn("could not tell whether the runner is idle; trying again", "id", id, "err", err, "retry_in", next)
+		select {
+		case <-ctx.Done():
+		case <-time.After(next):
+		}
+		wait = min(wait*2, time.Minute)
+	}
+	return false
+}
+
 // register asks for a JIT config, with a fresh name per attempt: the call
 // creates a runner, so retrying under the same name after a lost response
 // would conflict. An orphan from a lost response stays offline until the
 // next start removes it, or GitHub does within a day.
-func (s *Supervisor) register(ctx context.Context, p *pool) (*github.JITRunner, error) {
+func (s *Supervisor) register(ctx, accept context.Context, p *pool) (*github.JITRunner, error) {
 	var lastErr error
 	for attempt := 1; attempt <= 3; attempt++ {
 		req := github.JITRequest{
@@ -507,8 +612,8 @@ func (s *Supervisor) register(ctx context.Context, p *pool) (*github.JITRunner, 
 			return nil, fmt.Errorf("registering a runner in %s: %w%s", p.runner.Scope(), err, p.runner.PermissionHint())
 		}
 		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
+		case <-accept.Done():
+			return nil, accept.Err()
 		case <-time.After(time.Duration(attempt) * s.Backoff / 2):
 		}
 	}

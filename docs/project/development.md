@@ -10,7 +10,7 @@ whose `run.sh` reports what a job can see (uid, capabilities, sudo, files
 from the previous job, whether the LAN, the host, metadata and IPv6 are
 reachable, whether DNS works and whether it can change the firewall), runs
 two runners through the supervisor against a fake GitHub, and checks a
-graceful stop deregisters them. CI runs it on every pull request, plus a build
+graceful stop deregisters them and that a drain lets a busy one finish. CI runs it on every pull request, plus a build
 of the real image.
 
 Roadmap: a guided `ghsr init` that creates the GitHub App through the App

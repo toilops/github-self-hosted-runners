@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"text/tabwriter"
 	"time"
@@ -59,11 +60,17 @@ type app struct {
 	host *host
 	// guide replaces GitHub, the browser and the terminal in ghsr init's tests.
 	guide *guideHooks
+	// drain is set while ghsr up runs, the one command that can drain.
+	drain atomic.Pointer[drain]
 }
 
-// Execute runs ghsr and returns the process exit code.
-func Execute(ctx context.Context) int {
+// Execute runs ghsr and returns the process exit code. SIGINT and SIGTERM
+// on sigs cancel the command; ghsr up can also drain (see handleSignals).
+func Execute(ctx context.Context, sigs <-chan os.Signal) int {
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
 	a := &app{out: os.Stdout, errOut: os.Stderr, docker: docker.New()}
+	go a.handleSignals(sigs, stop)
 	cmd := a.root()
 	cmd.SetArgs(os.Args[1:])
 	err := cmd.ExecuteContext(ctx)
@@ -231,22 +238,34 @@ func owner(configPath string) string {
 	return hex.EncodeToString(sum[:])[:12]
 }
 
-// lockPath is the lock file for this installation: in /run/ghsr for root,
-// else in the user's state directory (a service running as that user uses
-// the same one, through its HOME).
+// rootStateDir is where ghsr up keeps its state when run as root.
+const rootStateDir = "/run/ghsr"
+
+// homeStateDir is the default state directory of a user.
+func homeStateDir(home string) string { return filepath.Join(home, ".local", "state", "ghsr") }
+
+// stateDir is where this process keeps its lock: /run/ghsr for root, else
+// the user's state directory (a service running as that user uses the same
+// one, through its HOME).
+func stateDir() (string, error) {
+	if os.Geteuid() == 0 {
+		return rootStateDir, nil
+	}
+	if dir := os.Getenv("XDG_STATE_HOME"); dir != "" {
+		return filepath.Join(dir, "ghsr"), nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return homeStateDir(home), nil
+}
+
+// lockPath is the lock file for this installation.
 func lockPath(own string) (string, error) {
-	dir := os.Getenv("XDG_STATE_HOME")
-	switch {
-	case os.Geteuid() == 0:
-		dir = "/run/ghsr"
-	case dir != "":
-		dir = filepath.Join(dir, "ghsr")
-	default:
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return "", err
-		}
-		dir = filepath.Join(home, ".local", "state", "ghsr")
+	dir, err := stateDir()
+	if err != nil {
+		return "", err
 	}
 	return filepath.Join(dir, own+".lock"), nil
 }
@@ -303,8 +322,12 @@ func (a *app) upCmd() *cobra.Command {
 		Use:   "up",
 		Short: "Build the image if needed and serve jobs until stopped",
 		Long: `Keeps each configured runner pool registered and waiting for jobs. Every
-job runs in a new container that is deleted afterwards. Ctrl-C (or SIGTERM)
-cancels running jobs gracefully and removes their registrations.`,
+job runs in a new container that is deleted afterwards.
+
+Ctrl-C takes no new jobs, lets running ones finish and then exits; press it
+again to cancel them. SIGTERM cancels running jobs straight away. Either way
+their registrations are removed. ghsr service restart --drain and stop
+--drain do the same for the background service.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
@@ -327,6 +350,11 @@ cancels running jobs gracefully and removes their registrations.`,
 				return err
 			}
 			defer release()
+			dr, err := a.startDrain(own, log)
+			if err != nil {
+				return err
+			}
+			defer dr.close()
 			info, err := a.docker.Info(ctx)
 			if err != nil {
 				return err
@@ -352,13 +380,18 @@ cancels running jobs gracefully and removes their registrations.`,
 				Owner:     own,
 				Log:       log,
 				JobOutput: a.out,
+				Drain:     dr.started,
 				Version:   a.targetVersion(ctx, c, m, log),
 			}
 			if c.Network.FirewallEnabled() {
 				s.Firewall = &firewall.Netns{Docker: a.docker, Policy: firewall.Policy{AllowDNS: c.Network.AllowDNS, Block: c.Network.Block}}
 			}
 			log.Info("starting", "ghsr", Version, "config", a.configPath, "runner", s.Version, "pools", len(c.Runners), "docker", info.OperatingSystem)
-			return s.Run(ctx)
+			if err := s.Run(ctx); err != nil {
+				return err
+			}
+			dr.finish(ctx)
+			return nil
 		},
 	}
 	cmd.Flags().StringVar(&logFile, "log-file", "", "write logs and job output to this file, rotated at 10 MB (keeps 3); the macOS service uses it")
@@ -371,7 +404,7 @@ func (a *app) downCmd() *cobra.Command {
 		Short: "Clean up after a crash: stop leftover containers and registrations",
 		Long: `Stops this config's ghsr containers (cancelling any job in progress),
 removes their registrations from GitHub, and deletes ghsr's networks.
-ghsr up does the container and registration part itself on Ctrl-C; use down
+ghsr up does the container and registration part itself when it stops; use down
 after a crash, or to remove the networks. It refuses while ghsr up is
 running.`,
 		Args: cobra.NoArgs,

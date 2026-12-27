@@ -23,7 +23,7 @@ remove their registrations.
 ```sh
 ghsr service status            # installed? running? pid
 ghsr logs -f                   # follow its output, job logs included
-ghsr service restart           # e.g. after editing the config
+ghsr service restart --drain   # e.g. after editing the config
 ghsr service stop | start
 ghsr service uninstall
 ```
@@ -32,10 +32,41 @@ After upgrading or moving `ghsr` or the config, run `ghsr service install`
 again: it rewrites the unit and restarts the service only if the unit
 changed (`--restart` restarts anyway). A restart cancels running jobs, so
 `install` and `service restart` check GitHub first and refuse while any of
-this config's runners is busy; wait, or pass `--force`. `ghsr service
-status` and `ghsr doctor` read the installed unit and tell you when the
-binary it runs is gone or replaced, or its config is missing.
-`ghsr service install --print` shows the unit without installing it.
+this config's runners is busy: pass `--drain` to let the jobs finish first,
+or `--force` to cancel them. `ghsr service status` and `ghsr doctor` read the
+installed unit and tell you when the binary it runs is gone or replaced, or
+its config is missing. `ghsr service install --print` shows the unit without
+installing it.
+
+## Letting jobs finish first
+
+```sh
+ghsr service restart --drain                 # finish running jobs, then restart
+ghsr service stop --drain                    # finish running jobs, then stop
+ghsr service install --drain                 # the same, if installing needs a restart
+ghsr service restart --drain --timeout 30m   # cancel jobs still running after 30 minutes
+```
+
+With `--drain` the service takes no new jobs, removes its idle runners and
+lets busy ones finish. The command waits for that before it restarts or stops
+the service. GitHub decides which runners are idle: it refuses to remove one
+that has a job, so a job that arrives just as the drain starts still runs.
+Jobs queued in the meantime wait on GitHub until ghsr is back.
+
+There is no time limit unless you pass `--timeout`, but
+`resources.max_job_duration` still applies to each job. If you interrupt the
+command, the service still finishes its jobs. About a minute later it exits,
+and systemd or launchd starts it again, so run `ghsr service stop --drain`
+to the end if you want it to stay stopped.
+
+`ghsr service stop` without `--drain` cancels running jobs. In a terminal,
+the first Ctrl-C on `ghsr up` drains and the second cancels.
+
+A ghsr from before `--drain` can't be drained. The command says so and
+changes nothing, so restart that one without `--drain` when no jobs are
+running.
+
+## Other setups
 
 A config that reads its token from an environment variable
 (`auth.token.env`) can't be used by a service, which doesn't get your

@@ -33,6 +33,9 @@ type host struct {
 	executable func() (string, error)
 	cmd        service.Runner
 	sleep      func(time.Duration)
+	kill       func(pid int, sig syscall.Signal) error
+	// drainPoll is how often a drain is checked on.
+	drainPoll time.Duration
 }
 
 func (a *app) hostInfo() (*host, error) {
@@ -46,7 +49,7 @@ func (a *app) hostInfo() (*host, error) {
 	return &host{
 		goos: runtime.GOOS, euid: os.Geteuid(), uid: os.Getuid(), user: cur,
 		lookup: user.Lookup, getenv: os.Getenv, executable: executable,
-		cmd: service.Exec{},
+		cmd: service.Exec{}, kill: syscall.Kill, drainPoll: time.Second,
 	}, nil
 }
 
@@ -414,7 +417,7 @@ func (a *app) guardRestart(ctx context.Context, h *host, spec service.Spec, forc
 		return nil
 	}
 	if n > 0 {
-		return fmt.Errorf("%d job(s) are running and a restart would cancel them; wait for them to finish, or pass --force", n)
+		return fmt.Errorf("%d job(s) are running and a restart would cancel them; pass --drain to let them finish first, or --force to cancel them", n)
 	}
 	return nil
 }
@@ -445,11 +448,13 @@ terminal, restarts if it stops, and starts again after a reboot.
 Run install again after upgrading or moving ghsr or the config: it rewrites
 the unit and restarts the service if anything changed. A restart cancels
 running jobs, so install and restart refuse while jobs are running unless
-you pass --force. ghsr logs shows its output.`,
+you pass --force. Pass --drain to install, restart or stop to let them finish
+first. ghsr logs shows its output.`,
 	}
 
 	var inst serviceOpts
 	var noStart, printOnly, restartFlag, force bool
+	var installDrain drainOpts
 	install := &cobra.Command{
 		Use:   "install",
 		Short: "Install and start the service for this config",
@@ -466,6 +471,9 @@ you pass --force. ghsr logs shows its output.`,
 			}
 			m, err := a.serviceManager(cmd, inst, true)
 			if err != nil {
+				return err
+			}
+			if err := installDrain.validate(); err != nil {
 				return err
 			}
 			if err := a.checkServiceConfig(h, m.Spec); err != nil {
@@ -490,7 +498,12 @@ you pass --force. ghsr logs shows its output.`,
 				}
 			}
 			if restart, err := m.WouldRestart(ctx, opts); err == nil && restart {
-				if err := a.guardRestart(ctx, h, m.Spec, force); err != nil {
+				if installDrain.drain {
+					err = a.drainService(ctx, h, m, installDrain, "restart")
+				} else {
+					err = a.guardRestart(ctx, h, m.Spec, force)
+				}
+				if err != nil {
 					return err
 				}
 			}
@@ -518,6 +531,8 @@ you pass --force. ghsr logs shows its output.`,
 	install.Flags().BoolVar(&printOnly, "print", false, "print the unit file instead of installing it")
 	install.Flags().BoolVar(&restartFlag, "restart", false, "restart a running service even if the unit is unchanged")
 	install.Flags().BoolVar(&force, "force", false, "restart even if jobs are running (they are cancelled)")
+	installDrain.flags(install, "restart")
+	install.MarkFlagsMutuallyExclusive("drain", "force")
 
 	simple := func(use, short string, run func(*service.Manager, *host, *cobra.Command) error) *cobra.Command {
 		var o serviceOpts
@@ -542,6 +557,7 @@ you pass --force. ghsr logs shows its output.`,
 	}
 
 	var restartForce bool
+	var stopDrain, restartDrain drainOpts
 	uninstall := simple("uninstall", "Stop the service and remove it", func(m *service.Manager, _ *host, cmd *cobra.Command) error {
 		if err := m.Uninstall(cmd.Context()); err != nil {
 			return err
@@ -552,10 +568,23 @@ you pass --force. ghsr logs shows its output.`,
 	start := simple("start", "Start the service", func(m *service.Manager, _ *host, cmd *cobra.Command) error {
 		return m.Start(cmd.Context())
 	})
-	stop := simple("stop", "Stop the service (running jobs are cancelled and deregistered)", func(m *service.Manager, _ *host, cmd *cobra.Command) error {
+	stop := simple("stop", "Stop the service (running jobs are cancelled, unless you pass --drain)", func(m *service.Manager, h *host, cmd *cobra.Command) error {
+		if err := a.drainService(cmd.Context(), h, m, stopDrain, "stop"); err != nil {
+			return err
+		}
 		return m.Stop(cmd.Context())
 	})
+	stopDrain.flags(stop, "stop")
 	restart := simple("restart", "Restart the service, for example after upgrading ghsr", func(m *service.Manager, h *host, cmd *cobra.Command) error {
+		if restartDrain.drain {
+			if err := a.drainService(cmd.Context(), h, m, restartDrain, "restart"); err != nil {
+				return err
+			}
+			return m.Restart(cmd.Context())
+		}
+		if err := restartDrain.validate(); err != nil {
+			return err
+		}
 		if st, err := m.State(cmd.Context()); err == nil && st.Running {
 			if err := a.guardRestart(cmd.Context(), h, m.Spec, restartForce); err != nil {
 				return err
@@ -564,6 +593,8 @@ you pass --force. ghsr logs shows its output.`,
 		return m.Restart(cmd.Context())
 	})
 	restart.Flags().BoolVar(&restartForce, "force", false, "restart even if jobs are running (they are cancelled)")
+	restartDrain.flags(restart, "restart")
+	restart.MarkFlagsMutuallyExclusive("drain", "force")
 	status := simple("status", "Show whether the service is installed and running", func(m *service.Manager, h *host, cmd *cobra.Command) error {
 		st, err := m.State(cmd.Context())
 		if err != nil {

@@ -23,6 +23,7 @@ import (
 	"github.com/toilops/github-self-hosted-runners/internal/config"
 	"github.com/toilops/github-self-hosted-runners/internal/docker"
 	"github.com/toilops/github-self-hosted-runners/internal/firewall"
+	"github.com/toilops/github-self-hosted-runners/internal/github"
 	"github.com/toilops/github-self-hosted-runners/internal/image"
 )
 
@@ -157,6 +158,41 @@ runners: [{name: e2e, repository: octo/e2e, count: 2, labels: [e2e], resources: 
 	}
 	if len(gh.deleted) != 2 {
 		t.Errorf("stopped runners deregistered %d times, want 2", len(gh.deleted))
+	}
+	if cs, _ := d.ListManaged(context.Background()); len(cs) != 0 {
+		t.Errorf("containers left behind: %+v", cs)
+	}
+
+	// A drain stops the idle runner and lets the busy one finish its job.
+	w := s.JobOutput.(*syncWriter)
+	w.mu.Lock()
+	out.Reset()
+	w.mu.Unlock()
+	gh.mu.Lock()
+	gh.jitPrefix = "slowjob-"
+	gh.deleted = nil
+	busy := gh.nextID + 1
+	gh.deleteErrs = map[int64][]error{busy: {&github.APIError{Status: 422}}}
+	gh.mu.Unlock()
+	drain := make(chan struct{})
+	s.Drain = drain
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- s.Run(ctx) }()
+	for strings.Count(syncString(s, out), "fake-runner: working") < 2 && ctx.Err() == nil {
+		time.Sleep(100 * time.Millisecond)
+	}
+	close(drain)
+	if err := <-done; err != nil || ctx.Err() != nil {
+		t.Fatalf("drain: %v %v", err, ctx.Err())
+	}
+	log = syncString(s, out)
+	if strings.Count(log, "fake-runner: job done") != 1 || strings.Count(log, "fake-runner: got SIGTERM") != 1 {
+		t.Errorf("want one job finished and one idle runner stopped:\n%s", log)
+	}
+	if len(gh.deleted) != 1 || gh.deleted[0] == busy {
+		t.Errorf("deleted %v, busy runner is %d", gh.deleted, busy)
 	}
 	if cs, _ := d.ListManaged(context.Background()); len(cs) != 0 {
 		t.Errorf("containers left behind: %+v", cs)

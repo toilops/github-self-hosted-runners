@@ -55,8 +55,8 @@ sudo install -m 0755 ghsr /usr/local/bin/ghsr
 sudo ghsr service install --system --user ghsr     # restarts only if the unit changed
 ```
 
-If jobs are running, `service install` and `service restart` refuse until
-they finish; pass `--force` to cancel them.
+If jobs are running, `service install` and `service restart` refuse. Pass
+`--drain` to let them finish first, or `--force` to cancel them.
 
 ## Already running as root?
 
