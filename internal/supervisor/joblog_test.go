@@ -105,3 +105,18 @@ func TestLogsJobAndResult(t *testing.T) {
 		t.Error("container lacks the runner's name")
 	}
 }
+
+// A job that ends badly is still named in the log.
+func TestFailureNamesJob(t *testing.T) {
+	d := &printDocker{fakeDocker: fakeDocker{codes: []int{1}}, outputs: []string{"2026-01-02 15:04:06Z: Running job: build\n"}}
+	s, _ := newSupervisor(t, "runners: [{name: ui, repository: octo/ui, labels: [x]}]", &fakeGitHub{}, &d.fakeDocker)
+	s.Docker = d
+	var log bytes.Buffer
+	s.Log = slog.New(slog.NewTextHandler(&syncWriter{w: &log}, nil))
+	if err := runUntil(t, s, func() bool { return d.nRuns() >= 2 }); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(log.String(), `err="job \"build\" on ui-`) || !strings.Contains(log.String(), "container exited with status 1") {
+		t.Errorf("log:\n%s", log.String())
+	}
+}

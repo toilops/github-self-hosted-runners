@@ -15,6 +15,7 @@ import (
 	"github.com/toilops/github-self-hosted-runners/internal/config"
 	"github.com/toilops/github-self-hosted-runners/internal/docker"
 	"github.com/toilops/github-self-hosted-runners/internal/github"
+	"github.com/toilops/github-self-hosted-runners/internal/service"
 	"github.com/toilops/github-self-hosted-runners/internal/supervisor"
 )
 
@@ -38,7 +39,9 @@ func TestRunnerState(t *testing.T) {
 		{"busy", old, running, busy, true, stateBusy},
 		{"busy, output not understood", old, supervisor.JobLog{}, busy, true, stateBusy},
 		{"busy, GitHub lags", old, running, online, true, stateBusy},
-		{"done, GitHub lags", old, done, busy, true, stateStopping},
+		{"faked result, GitHub says busy", old, done, busy, true, stateBusy},
+		{"done", old, done, online, true, stateStopping},
+		{"done, gone from GitHub", old, done, nil, true, stateStopping},
 		{"connecting", young, supervisor.JobLog{}, offline, true, stateStarting},
 		{"lost connection", old, listening, offline, true, stateOffline},
 		{"deleted on GitHub", old, listening, nil, true, stateOffline},
@@ -130,7 +133,7 @@ app   app-1a2b3c4d  busy   build  4m
 app   app-5e6f7a8b  idle   -      22m
 `
 	for _, up = range []bool{true, false} {
-		rep, err := a.status(context.Background(), c, now)
+		rep, err := a.status(context.Background(), statusQuery{config: c, now: now})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -148,9 +151,9 @@ app   app-5e6f7a8b  idle   -      22m
 }
 
 func TestStatusJSON(t *testing.T) {
-	// No containers: GitHub isn't asked, and lists are empty, not null.
+	// No containers: lists are empty, not null.
 	e := newTestEnv(t)
-	e.writeConfig(t, "auth: {token: {file: token}}")
+	e.writeConfig(t, "api_url: https://127.0.0.1:1\nauth: {token: {file: token}}") // nothing listens there
 	bin := filepath.Join(e.dir, "docker")
 	os.WriteFile(bin, []byte("#!/bin/sh\n"), 0o755)
 	t.Setenv("GHSR_DOCKER", bin)
@@ -166,7 +169,7 @@ func TestStatusJSON(t *testing.T) {
 	if err := json.Unmarshal([]byte(e.out.String()), &rep); err != nil {
 		t.Fatalf("%v\n%s", err, e.out)
 	}
-	if rep.Config != e.cfg || len(rep.Pools) != 1 || rep.Pools[0] != (statusPool{Name: "app", Scope: "repos/o/r", Count: 1}) {
+	if rep.Config != e.cfg || len(rep.Pools) != 1 || rep.Pools[0].Name != "app" || rep.Pools[0].Scope != "repos/o/r" || rep.Pools[0].Count != 1 {
 		t.Errorf("%+v", rep)
 	}
 	if !strings.Contains(e.out.String(), `"runners": []`) {
@@ -185,6 +188,10 @@ func TestPoolLines(t *testing.T) {
 		"Jan  2 15:04:05 host ghsr[12]: time=x level=INFO msg=stopped runner=app slot=1":  true,
 		"time=x level=ERROR msg=\"stopping runner pool\" runner=app":                      true,
 		"ghsr: runner \"app\": repos/o/r is public":                                       true,
+		"runner \"app\": repos/o/r is public":                                             true,
+		"time=x level=INFO msg=\"job started\" runner=web slot=1 job=\"x runner=app y\"":  false,
+		"time=x level=INFO msg=\"say \\\" runner=app \" runner=web slot=1":                false,
+		"msg=\"job finished\" runner=app":                                                 false,
 		"ghsr-app-1-1 | the pool app-1":                                                   false,
 		"ghsr-web-1 | time=x runner=app slot=1":                                           false,
 		"time=x level=INFO msg=stopped runner=app-1 slot=1":                               false,
@@ -211,5 +218,39 @@ func TestLogsPool(t *testing.T) {
 	}
 	if err := e.run(t, "logs", "--pool", ""); err == nil {
 		t.Error("empty --pool accepted")
+	}
+}
+
+// A service that runs as another account: root reports on it, without using
+// a credential that account's config names.
+func TestStatusOtherAccount(t *testing.T) {
+	e := newTestEnv(t)
+	e.writeConfig(t, "api_url: https://127.0.0.1:1\nauth: {token: {file: token}}")
+	os.Chmod(e.cfg, 0o644)
+	os.Chmod(filepath.Join(e.dir, "token"), 0o644)
+	bin := filepath.Join(e.dir, "docker")
+	os.WriteFile(bin, []byte("#!/bin/sh\n"), 0o755)
+	t.Setenv("GHSR_DOCKER", bin)
+	e.as("root", 0)
+	if err := e.run(t, "-c", e.cfg, "service", "install", "--user", "ghsr"); err != nil {
+		t.Fatal(err)
+	}
+	os.Remove(filepath.Join(e.dir, "token")) // would be reported if it were read
+	e.rec.active = true
+
+	path := serviceDrainPath(e.host, service.Spec{Kind: service.KindSystemdSystem, User: "ghsr", Home: filepath.Join(e.dir, "home-ghsr"), Config: e.cfg})
+	os.MkdirAll(filepath.Dir(path), 0o700)
+	for state, want := range map[string]bool{drainReady: false, drainRunning: true, drainDone: true} {
+		os.WriteFile(path, []byte("99 "+state+"\n"), 0o600)
+		if err := e.run(t, "status"); err != nil {
+			t.Fatal(err)
+		}
+		out := e.out.String()
+		if !strings.Contains(out, "sudo -u ghsr ghsr status") || strings.Contains(out, "couldn't ask GitHub:") {
+			t.Errorf("%s:\n%s", state, out)
+		}
+		if strings.Contains(out, "draining: taking no new jobs") != want {
+			t.Errorf("%s:\n%s", state, out)
+		}
 	}
 }

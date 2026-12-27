@@ -64,7 +64,8 @@ This builds from source; `ghsr version` then reports the module version.
 Replace the binary the same way. If ghsr runs as a service, run
 `ghsr service install` again afterwards: it rewrites the unit for the new
 binary and restarts the service only if the unit changed, and refuses
-while jobs are running unless you pass `--force`
+while jobs are running unless you pass `--drain` (let them finish first) or
+`--force` (cancel them)
 ([Running in the background](../guides/service.md)).
 
 ## Shell completion

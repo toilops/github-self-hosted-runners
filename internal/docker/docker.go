@@ -237,7 +237,7 @@ type Result struct {
 }
 
 // Run creates a job container, starts it attached and waits for it to
-// exit, copying its output to out. Creating first means a cancel always
+// exit, copying its output to out, whose Write must not fail. Creating first means a cancel always
 // has a container to stop. On cancel (or MaxDuration) it stops the
 // container, giving the runner 60 s to cancel its job, and waits a bounded
 // time before force-removing it.
@@ -258,21 +258,10 @@ func (d *CLI) Run(ctx context.Context, s RunSpec, out io.Writer) (Result, error)
 	// Own process group: a Ctrl-C in the terminal goes to ghsr, which stops
 	// the container gracefully, not straight to the docker CLI.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	pr, pw := io.Pipe()
-	cmd.Stdout, cmd.Stderr = pw, pw
-	copied := make(chan struct{})
-	go func() {
-		defer close(copied)
-		sc := bufio.NewScanner(pr)
-		sc.Buffer(make([]byte, 64*1024), 1024*1024)
-		for sc.Scan() {
-			fmt.Fprintln(out, sc.Text())
-		}
-		_, _ = io.Copy(io.Discard, pr)
-	}()
+	// The same writer for both, so that os/exec writes to it from one
+	// goroutine, which cmd.Wait waits for.
+	cmd.Stdout, cmd.Stderr = out, out
 	if err := cmd.Start(); err != nil {
-		pw.Close()
-		<-copied
 		d.RemoveForce(context.Background(), s.Name)
 		return Result{ExitCode: -1}, err
 	}
@@ -295,8 +284,6 @@ func (d *CLI) Run(ctx context.Context, s RunSpec, out io.Writer) (Result, error)
 		res.TimedOut = true
 		err = d.stopAndWait(s.Name, cmd, done)
 	}
-	pw.Close()
-	<-copied
 	var exit *exec.ExitError
 	switch {
 	case errors.As(err, &exit):
@@ -418,7 +405,8 @@ func (d *CLI) ListManaged(ctx context.Context) ([]Container, error) {
 	return cs, nil
 }
 
-// Logs calls line with each line a container has printed so far.
+// Logs calls line with each line a container has printed to stdout so far;
+// of a very long line, only the start.
 func (d *CLI) Logs(ctx context.Context, name string, line func(string)) error {
 	cmd := exec.CommandContext(ctx, d.Bin, "logs", name)
 	var stderr bytes.Buffer
@@ -430,12 +418,17 @@ func (d *CLI) Logs(ctx context.Context, name string, line func(string)) error {
 	if err := cmd.Start(); err != nil {
 		return err
 	}
-	sc := bufio.NewScanner(stdout)
-	sc.Buffer(make([]byte, 64*1024), 1024*1024)
-	for sc.Scan() {
-		line(sc.Text())
+	r := bufio.NewReaderSize(stdout, 16<<10)
+	for rest := false; ; {
+		l, more, err := r.ReadLine()
+		if err != nil {
+			break // the end, or cmd.Wait reports it
+		}
+		if !rest {
+			line(string(l))
+		}
+		rest = more
 	}
-	_, _ = io.Copy(io.Discard, stdout) // after a line too long to scan
 	if err := cmd.Wait(); err != nil {
 		return fmt.Errorf("docker logs %s: %w: %s", name, err, strings.TrimSpace(stderr.String()))
 	}

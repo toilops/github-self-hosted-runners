@@ -42,4 +42,6 @@ ghsr refuses to serve a **public** repository, or an organization runner
 group that allows public repositories, unless the runner sets
 `allow_public: true`: anyone who can open a pull request from a fork could
 run code on your machine. It checks at start and every five minutes, and
-stops a pool whose repository or group becomes public.
+pauses a pool whose repository or group becomes public, cancelling its
+running jobs. The pool resumes by itself once a check shows it is private
+again; if GitHub can't be asked, it stays paused.
