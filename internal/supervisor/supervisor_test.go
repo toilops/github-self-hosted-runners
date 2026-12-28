@@ -31,6 +31,7 @@ type fakeGitHub struct {
 	nextID        int64
 	runners       []github.Runner
 	jitPrefix     string
+	deleteErrs    map[int64][]error // per runner, returned in order before succeeding
 }
 
 func (f *fakeGitHub) GenerateJITConfig(_ context.Context, scope string, r github.JITRequest) (*github.JITRunner, error) {
@@ -49,8 +50,15 @@ func (f *fakeGitHub) GenerateJITConfig(_ context.Context, scope string, r github
 func (f *fakeGitHub) DeleteRunner(_ context.Context, _ string, id int64) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if errs := f.deleteErrs[id]; len(errs) > 0 {
+		f.deleteErrs[id] = errs[1:]
+		return errs[0]
+	}
 	f.deleted = append(f.deleted, id)
 	return nil
+}
+func (f *fakeGitHub) DeleteIdleRunner(ctx context.Context, scope string, id int64) error {
+	return f.DeleteRunner(ctx, scope, id)
 }
 func (f *fakeGitHub) ListRunners(context.Context, string) ([]github.Runner, error) {
 	f.mu.Lock()
@@ -81,6 +89,7 @@ type fakeDocker struct {
 	codes   []int // exit codes in order; then block until ctx is done
 	managed []docker.Container
 	removed []string
+	finish  chan struct{} // when closed, waiting containers exit 0
 }
 
 func (d *fakeDocker) EnsureNetwork(context.Context, string, string) (docker.Network, error) {
@@ -104,8 +113,12 @@ func (d *fakeDocker) Run(ctx context.Context, s docker.RunSpec, out io.Writer) (
 	if code >= 0 {
 		return docker.Result{ExitCode: code}, nil
 	}
-	<-ctx.Done()
-	return docker.Result{ExitCode: 143}, nil
+	select {
+	case <-ctx.Done():
+		return docker.Result{ExitCode: 143}, nil
+	case <-d.finish:
+		return docker.Result{}, nil
+	}
 }
 func (d *fakeDocker) nRuns() int {
 	d.mu.Lock()
@@ -515,7 +528,7 @@ func TestRegisterRetries(t *testing.T) {
 	gh := &fakeGitHub{jitErrs: []error{&github.APIError{Status: 502}, &github.APIError{Status: 502}}}
 	s, _ := newSupervisor(t, "runners: [{name: ui, repository: octo/ui, labels: [x]}]", gh, &fakeDocker{})
 	p := &pool{runner: s.Config.Runners[0], gh: gh, groupID: 1}
-	reg, err := s.register(context.Background(), p)
+	reg, err := s.register(context.Background(), context.Background(), p)
 	if err != nil || reg == nil {
 		t.Fatalf("register: %v", err)
 	}
@@ -525,14 +538,14 @@ func TestRegisterRetries(t *testing.T) {
 
 	gh = &fakeGitHub{jitErrs: []error{&github.APIError{Status: 403, Message: "Resource not accessible by integration"}}}
 	p.gh = gh
-	_, err = s.register(context.Background(), p)
+	_, err = s.register(context.Background(), context.Background(), p)
 	if err == nil || len(gh.requests) != 1 || !strings.Contains(err.Error(), "Administration") {
 		t.Errorf("403 should fail fast with a hint: %v (%d attempts)", err, len(gh.requests))
 	}
 
 	gh = &fakeGitHub{jitErrs: []error{&github.APIError{Status: 403, Message: "secondary rate limit", RetryAfter: time.Minute}}}
 	p.gh = gh
-	_, err = s.register(context.Background(), p)
+	_, err = s.register(context.Background(), context.Background(), p)
 	if d, ok := github.RateLimited(err); !ok || d != time.Minute || strings.Contains(err.Error(), "Administration") {
 		t.Errorf("rate limit: %v %v %v", d, ok, err)
 	}

@@ -22,5 +22,6 @@ elif [ "$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6)" = 1 ]; then say "ipv6 o
 else say "ipv6 ON"; fi
 case "$*" in
   *sleep*) trap 'say "got SIGTERM"; exit 143' TERM; say "waiting for a job"; sleep 300 & wait; exit 0 ;;
+  *slowjob*) trap 'say "got SIGTERM"; exit 143' TERM; say "working"; sleep 15 & wait ;;
 esac
 say "job done"
