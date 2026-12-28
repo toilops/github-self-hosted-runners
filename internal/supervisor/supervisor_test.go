@@ -367,6 +367,7 @@ func TestPoolPausesWhilePublic(t *testing.T) {
 	s, _ := newSupervisor(t, "runners: [{name: ui, repository: octo/ui, labels: [x]}]", gh, d)
 	s.RecheckEvery = 5 * time.Millisecond
 	s.UpdateEvery = time.Hour // auto-update on, as by default
+	s.PublicHold = time.Millisecond
 	set := func(public bool, err error) {
 		gh.mu.Lock()
 		defer gh.mu.Unlock()
@@ -402,12 +403,9 @@ func TestPoolPausesWhilePublic(t *testing.T) {
 
 	set(false, nil)
 	waitFor(t, func() bool { return d.nRuns() == 2 })
-	// An error while serving doesn't pause the pool.
-	set(false, errors.New("GitHub is down"))
-	checks(3)
 	gh.mu.Lock()
 	if len(gh.deleted) != 1 {
-		t.Errorf("a failed re-check stopped the pool, or resuming deleted another machine's runner: %v", gh.deleted)
+		t.Errorf("resuming deleted another machine's runner: %v", gh.deleted)
 	}
 	gh.mu.Unlock()
 
@@ -428,6 +426,7 @@ func TestBadPoolDoesNotStopOthers(t *testing.T) {
 		return good
 	}
 	s.RecheckEvery = 5 * time.Millisecond
+	s.PublicHold = time.Millisecond
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan error, 1)

@@ -328,7 +328,7 @@ func poolState(ctx context.Context, r config.Runner, clientFor func(config.Runne
 	if err := verifyRunner(ctx, clientFor(r), r); err != nil {
 		return poolBlocked, strings.TrimPrefix(err.Error(), fmt.Sprintf("runner %q: ", r.Name))
 	}
-	return poolDown, "no runners, but nothing on GitHub blocks it; is ghsr up running? (see ghsr logs)"
+	return poolDown, "no runners, but nothing on GitHub blocks it now; ghsr up isn't running, or it is holding the pool because it was public (see ghsr logs)"
 }
 
 // runnerState combines the container, the runner's output and GitHub's view
