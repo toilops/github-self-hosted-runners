@@ -77,7 +77,7 @@ prints the lines it took out. The rest of the file is left as it is. (The
 comment above the first pool stays: it may be about the whole list.)
 
 A running ghsr keeps serving the pool until it restarts. ghsr service restart
-refuses while the pool still has a job running.`,
+--drain lets the pool's running jobs finish first.`,
 		Example: `  ghsr runner remove api`,
 		Args:    cobra.ExactArgs(1),
 		RunE:    func(cmd *cobra.Command, args []string) error { return a.runnerRemove(cmd, args[0]) },
@@ -351,7 +351,7 @@ func (a *app) printApply(cmd *cobra.Command) {
 		if m.Spec.Kind == service.KindSystemdSystem && os.Geteuid() != 0 {
 			sudo = "sudo "
 		}
-		fmt.Fprintf(a.out, "to apply this to the background service: %sghsr service restart\n", sudo)
+		fmt.Fprintf(a.out, "to apply this to the background service once its running jobs finish: %sghsr service restart --drain\n", sudo)
 		return
 	}
 	if pid, ok := lockHolder(owner(a.configPath)); ok {
