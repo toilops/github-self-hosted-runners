@@ -221,6 +221,7 @@ func (a *app) images(c *config.Config) *image.Manager {
 		Releases: github.NewClient(publicAPI, nil),
 		Name:     c.Image.Name,
 		Extra:    c.Path(c.Image.Extra),
+		Dind:     c.UsesDind(),
 		MinAge:   c.Image.MinAgeDuration(),
 		Out:      a.errOut,
 	}
@@ -482,6 +483,9 @@ running.`,
 				if err := clientFor(r).DeleteRunner(ctx, r.Scope(), id); err != nil {
 					fmt.Fprintf(a.errOut, "  removing registration %d: %v\n", id, err)
 				}
+			}
+			if err := a.docker.RemoveVolumes(ctx, own); err != nil {
+				fmt.Fprintf(a.errOut, "%v\n", err)
 			}
 			for _, r := range c.Runners {
 				name := supervisor.NetworkName(r.Name)

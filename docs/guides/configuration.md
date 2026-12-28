@@ -26,6 +26,7 @@ runners:
     labels: [app]          # at least one label of your own
     count: 2               # runners waiting for jobs at once
     resources: {cpus: 2, memory: 4g, max_job_duration: 6h}
+    docker: off            # off | dind, see "Docker in jobs"
   - name: org
     organization: your-org
     runner_group: ghsr     # a group limited to the repositories it serves

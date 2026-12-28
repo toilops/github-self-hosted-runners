@@ -52,6 +52,7 @@ runners:
       pids_limit: 2048
       max_job_duration: 6h            # stop a job container after this long
       # disk: 20g                     # writable layer cap (overlay2 on xfs with pquota, btrfs, zfs)
+    # docker: dind                    # give each job its own rootless Docker; trusted repositories only
     # allow_public: false             # public repositories: fork PRs could run code here
 
   # An organization runner pool. Use a dedicated runner group limited to the

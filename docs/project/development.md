@@ -13,8 +13,13 @@ two runners through the supervisor against a fake GitHub, and checks a
 graceful stop deregisters them and that a drain lets a busy one finish. CI runs it on every pull request, plus a build
 of the real image.
 
-Roadmap: a guided `ghsr init` that creates the GitHub App through the App
-manifest flow, Docker-in-Docker for trusted jobs, Sysbox.
+`TestE2EDocker` does the same for `docker: dind`: the job builds an image,
+runs a service and a container with the workspace mounted, then tries to
+reach the LAN and the host from a build, from containers and with every
+capability its daemon can give. It runs with the firewall off as well, where
+the same probes must succeed, so a dead network can't pass for a firewall.
+
+Roadmap: Sysbox.
 
 Releases: [Releasing](releasing.md).
 

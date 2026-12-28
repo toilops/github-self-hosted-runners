@@ -43,6 +43,23 @@ before it registers a runner and refuses to start if they don't. `ghsr
 doctor` shows the error. On your own laptop, for your own private
 repositories, you can set `network.firewall: false`.
 
+**Docker in jobs doesn't start.** For a pool with `docker: dind`, ghsr
+starts a job's Docker daemon before it registers the runner, so if the
+daemon fails, the pool takes no jobs and the log says why. `ghsr doctor`
+runs the same check. Rootless Docker needs user namespaces on the host:
+
+- `sysctl user.max_user_namespaces` must not be 0, and on older Debian
+  `kernel.unprivileged_userns_clone` must be 1.
+- Ubuntu 24.04 and newer allow them only to programs with an AppArmor
+  profile. The sidecar runs `/usr/bin/rootlesskit`, which Ubuntu's own
+  profile (`/etc/apparmor.d/rootlesskit`) covers; check that it is there and
+  loaded.
+- `/dev/net/tun` must exist: `sudo modprobe tun`.
+- The host's own Docker must be a regular one, not rootless and without
+  `userns-remap`.
+- 5 GB must be free where Docker keeps its data. `docker system df` shows
+  what uses it.
+
 **DNS fails inside jobs.** If this host resolves names through a LAN
 resolver (a router, Pi-hole), add it to `network.allow_dns`; the firewall
 otherwise only lets jobs reach Docker's resolver.
