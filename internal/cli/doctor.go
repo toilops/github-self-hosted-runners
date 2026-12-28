@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"regexp"
 	"runtime"
 	"strings"
 	"time"
@@ -21,6 +22,16 @@ import (
 
 // doctorTimeout bounds the whole of `ghsr doctor`.
 const doctorTimeout = 2 * time.Minute
+
+// releaseTimeout bounds the check for a newer ghsr, so a host that can't
+// reach api.github.com isn't held up.
+const releaseTimeout = 10 * time.Second
+
+const (
+	ghsrRepo    = "toilops/github-self-hosted-runners"
+	installDocs = "https://toilops.github.io/github-self-hosted-runners/getting-started/install/"
+	upgradeDocs = installDocs + "#upgrading"
+)
 
 type report struct {
 	out      io.Writer
@@ -53,11 +64,12 @@ func (a *app) doctorCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "doctor",
 		Short: "Check everything ghsr depends on and say how to fix what's wrong",
-		Long: `Checks the config, the credential (and this machine's clock, which GitHub
-App tokens depend on), each runner pool's access and public-repository
-safety, the runners GitHub sees online, Docker, the runner image and whether
-it is current, that the egress firewall can be applied, and the background
-service. Exits non-zero if anything would stop ghsr from serving jobs.`,
+		Long: `Checks whether a newer ghsr is out (asking api.github.com), the config, the
+credential (and this machine's clock, which GitHub App tokens depend on),
+each runner pool's access and public-repository safety, the runners GitHub
+sees online, Docker, the runner image and whether it is current, that the
+egress firewall can be applied, and the background service. Exits non-zero
+if anything would stop ghsr from serving jobs.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx, cancel := context.WithTimeout(cmd.Context(), doctorTimeout)
@@ -79,7 +91,7 @@ service. Exits non-zero if anything would stop ghsr from serving jobs.`,
 }
 
 func (a *app) doctor(ctx context.Context, cmd *cobra.Command, r *report) {
-	r.info("ghsr", fmt.Sprintf("%s (%s/%s)", Version, runtime.GOOS, runtime.GOARCH))
+	a.doctorRelease(ctx, r)
 
 	// With a service installed and no -c, check the config the service
 	// uses, not this user's default.
@@ -115,6 +127,38 @@ func (a *app) doctor(ctx context.Context, cmd *cobra.Command, r *report) {
 		a.doctorFirewall(ctx, c, r)
 	}
 	a.doctorService(ctx, m, r)
+}
+
+var releaseRE = regexp.MustCompile(`^\d+\.\d+\.\d+$`)
+
+// doctorRelease reports this ghsr's version and whether a newer release is
+// out. Builds that aren't a release (a commit, a pre-release) aren't
+// compared. Not knowing isn't a problem worth a warning.
+func (a *app) doctorRelease(ctx context.Context, r *report) {
+	have := version()
+	detail := fmt.Sprintf("%s (%s/%s)", have, runtime.GOOS, runtime.GOARCH)
+	have = strings.TrimPrefix(have, "v")
+	if !releaseRE.MatchString(have) {
+		r.info("ghsr", detail)
+		return
+	}
+	api := a.releaseAPI
+	if api == "" {
+		api = publicAPI
+	}
+	ctx, cancel := context.WithTimeout(ctx, releaseTimeout)
+	defer cancel()
+	rel, err := github.NewClient(api, nil).LatestRelease(ctx, ghsrRepo)
+	if err != nil {
+		r.info("ghsr", fmt.Sprintf("%s; couldn't check for a newer release: %v", detail, err))
+		return
+	}
+	latest := strings.TrimPrefix(rel.TagName, "v")
+	if releaseRE.MatchString(latest) && image.CompareVersions(latest, have) > 0 {
+		r.warn("ghsr", fmt.Sprintf("%s; %s is available", detail, latest), "upgrade: "+upgradeDocs)
+		return
+	}
+	r.ok("ghsr", detail+", the latest release")
 }
 
 func dockerFix() string {
@@ -296,13 +340,17 @@ func (a *app) doctorService(ctx context.Context, m *service.Manager, r *report) 
 		}
 		return
 	}
+	if err := checkServiceBinary(h, m.Spec); isReplaceable(err) {
+		r.warn("service", fmt.Sprintf("%v, so another account could replace the ghsr that runs as %s", err, m.Spec.User),
+			"install ghsr where only root can change it, such as /usr/local/bin ("+installDocs+"),\nthen run that ghsr's service install")
+	}
 	desc := fmt.Sprintf("%s %s", kindText(m.Spec.Kind), m.Spec.Name)
 	if !st.Running {
 		r.warn("service", fmt.Sprintf("%s is %s", desc, st.Detail), "start it: ghsr service start"+systemFlag(h, m.Spec)+"; see why it stopped: ghsr logs"+systemFlag(h, m.Spec))
 		return
 	}
-	if drift := a.serviceDrift(h, m.Spec); len(drift) > 0 {
-		r.warn("service", fmt.Sprintf("%s running, but %s", desc, strings.Join(drift, "; ")), "run ghsr service install again (it restarts only if the unit changes)")
+	if drift := a.serviceDrift(h, m.Spec, st); len(drift) > 0 {
+		r.warn("service", fmt.Sprintf("%s running, but %s", desc, strings.Join(drift, "; ")), "run ghsr service install again (it restarts the service if it needs to)")
 		return
 	}
 	r.ok("service", fmt.Sprintf("%s %s, pid %d", desc, st.Detail, st.PID))

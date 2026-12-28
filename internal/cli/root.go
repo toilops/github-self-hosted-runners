@@ -59,6 +59,8 @@ type app struct {
 	host *host
 	// guide replaces GitHub, the browser and the terminal in ghsr init's tests.
 	guide *guideHooks
+	// releaseAPI replaces publicAPI for doctor's ghsr release check (tests).
+	releaseAPI string
 	// drain is set while ghsr up runs, the one command that can drain.
 	drain atomic.Pointer[drain]
 }
@@ -112,6 +114,9 @@ Get started:
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
+	// --version, the same line as ghsr version. (-v is --verbose.)
+	root.Version = versionLine()
+	root.SetVersionTemplate("{{.Version}}\n")
 	root.SetOut(a.out)
 	root.SetErr(a.errOut)
 	root.SetFlagErrorFunc(func(_ *cobra.Command, err error) error { return usageError{err} })
@@ -132,13 +137,33 @@ func (a *app) logger() *slog.Logger {
 func (a *app) loadConfig() (*config.Config, error) {
 	c, err := config.Load(a.configPath)
 	if errors.Is(err, os.ErrNotExist) {
-		hint := "run `ghsr config init` to create one"
-		if os.Geteuid() == 0 && os.Getenv("SUDO_USER") != "" {
-			hint = "ghsr doesn't need sudo: run it as yourself (in the docker group), or pass -c <file>"
-		}
-		return nil, fmt.Errorf("no config at %s; %s", a.configPath, hint)
+		return nil, missingConfig(a.configPath, os.Geteuid() == 0 && os.Getenv("SUDO_USER") != "")
 	}
 	return c, err
+}
+
+// systemConfig is config.SystemPath, except in tests.
+var systemConfig = config.SystemPath
+
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+// missingConfig says how to create the config. Under sudo, root's config
+// (/etc/ghsr) is used, so a config the user already has isn't found.
+func missingConfig(path string, sudo bool) error {
+	if sudo {
+		return fmt.Errorf("no config at %s, which is where ghsr looks under sudo\n"+
+			"to run ghsr as root, create it: sudo ghsr init (or sudo ghsr config init, with a GitHub App or token you already have)\n"+
+			"to use your own config, run ghsr without sudo, or pass -c <file>", path)
+	}
+	if dir := filepath.Dir(systemConfig); path != systemConfig && os.Geteuid() != 0 && fileExists(dir) {
+		return fmt.Errorf("no config at %s\n"+
+			"this machine has a ghsr set up for root in %s: use sudo to work with it\n"+
+			"to set up a separate one for your account: ghsr init", path, dir)
+	}
+	return fmt.Errorf("no config at %s; run `ghsr init` to set ghsr up, or `ghsr config init` if you already have a GitHub App or token", path)
 }
 
 // clients builds the credential and returns a client per runner. App
@@ -290,6 +315,8 @@ func lock(own string) (release func(), err error) {
 		f.Close()
 		return nil, fmt.Errorf("ghsr up is already running for this config (pid %s); stop it first (Ctrl-C, or ghsr service stop)", string(pid))
 	}
+	// The version goes first: a lock naming our pid means it is there.
+	_ = os.WriteFile(versionPath(path), []byte(versionRecord()), 0o600)
 	_ = f.Truncate(0)
 	_, _ = f.WriteAt([]byte(strconv.Itoa(os.Getpid())), 0)
 	return func() { f.Close() }, nil
@@ -351,6 +378,9 @@ their registrations are removed. ghsr service restart --drain and stop
 				return err
 			}
 			defer release()
+			if !versionRecorded(own) {
+				log.Warn("couldn't record this ghsr's version in the state directory; ghsr service install will think it is outdated and restart it")
+			}
 			dr, err := a.startDrain(own, log)
 			if err != nil {
 				return err
@@ -387,7 +417,7 @@ their registrations are removed. ghsr service restart --drain and stop
 			if c.Network.FirewallEnabled() {
 				s.Firewall = &firewall.Netns{Docker: a.docker, Policy: firewall.Policy{AllowDNS: c.Network.AllowDNS, Block: c.Network.Block}}
 			}
-			log.Info("starting", "ghsr", Version, "config", a.configPath, "runner", s.Version, "pools", len(c.Runners), "docker", info.OperatingSystem)
+			log.Info("starting", "ghsr", version(), "config", a.configPath, "runner", s.Version, "pools", len(c.Runners), "docker", info.OperatingSystem)
 			if err := s.Run(ctx); err != nil {
 				return err
 			}
@@ -570,19 +600,28 @@ on the old image; the next job of every runner starts from the new one.`,
 	return cmd
 }
 
+// version is this binary's version: the release it was built as, or, for a
+// go install build, the module version Go recorded.
+func version() string {
+	if Version == "dev" {
+		if bi, ok := debug.ReadBuildInfo(); ok && bi.Main.Version != "" && bi.Main.Version != "(devel)" {
+			return bi.Main.Version
+		}
+	}
+	return Version
+}
+
+func versionLine() string {
+	return fmt.Sprintf("ghsr %s (%s/%s, runner image %s)", version(), runtime.GOOS, runtime.GOARCH, image.EmbeddedVersion())
+}
+
 func (a *app) versionCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "version",
 		Short: "Print ghsr's version",
 		Args:  cobra.NoArgs,
 		Run: func(*cobra.Command, []string) {
-			v := Version
-			if v == "dev" {
-				if bi, ok := debug.ReadBuildInfo(); ok && bi.Main.Version != "" && bi.Main.Version != "(devel)" {
-					v = bi.Main.Version
-				}
-			}
-			fmt.Fprintf(a.out, "ghsr %s (%s/%s, runner image %s)\n", v, runtime.GOOS, runtime.GOARCH, image.EmbeddedVersion())
+			fmt.Fprintln(a.out, versionLine())
 		},
 	}
 }

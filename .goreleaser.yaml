@@ -31,6 +31,8 @@ archives:
 checksum:
   name_template: "{{ .ProjectName }}_{{ .Version }}_SHA256SUMS"
   algorithm: sha256
+  extra_files:
+    - glob: ./install.sh
 
 # Keyless cosign signature over the checksums file: Sigstore issues a
 # short-lived certificate for the release workflow's GitHub OIDC identity and
@@ -64,5 +66,7 @@ changelog:
 release:
   draft: false
   prerelease: auto
+  extra_files:
+    - glob: ./install.sh
   footer: |
     Verify the download first: see RELEASING.md, "Verifying a release".

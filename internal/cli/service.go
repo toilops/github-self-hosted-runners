@@ -33,8 +33,10 @@ type host struct {
 	getenv     func(string) string
 	executable func() (string, error)
 	cmd        service.Runner
-	sleep      func(time.Duration)
-	kill       func(pid int, sig syscall.Signal) error
+	// binaryCheck is checkNotReplaceable, except in tests.
+	binaryCheck func(path string, trusted []uint32) error
+	sleep       func(time.Duration)
+	kill        func(pid int, sig syscall.Signal) error
 	// drainPoll is how often a drain is checked on.
 	drainPoll time.Duration
 	// drainReport is how often a waiting command says what it waits for.
@@ -52,7 +54,7 @@ func (a *app) hostInfo() (*host, error) {
 	return &host{
 		goos: runtime.GOOS, euid: os.Geteuid(), uid: os.Getuid(), user: cur,
 		lookup: user.Lookup, getenv: os.Getenv, executable: executable,
-		cmd: service.Exec{}, kill: syscall.Kill, drainPoll: time.Second, drainReport: time.Minute,
+		cmd: service.Exec{}, binaryCheck: checkNotReplaceable, kill: syscall.Kill, drainPoll: time.Second, drainReport: time.Minute,
 	}, nil
 }
 
@@ -272,7 +274,7 @@ func (a *app) serviceConfig(h *host, spec service.Spec) (*config.Config, error) 
 	if runsAsCaller(h, spec) {
 		c, err := config.Load(spec.Config)
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf("no config at %s; run `ghsr config init` first", spec.Config)
+			return nil, missingConfig(spec.Config, h.euid == 0 && h.getenv("SUDO_USER") != "")
 		}
 		return c, err
 	}
@@ -360,11 +362,15 @@ func readableBy(path string, u *user.User) error {
 }
 
 // serviceDrift lists what has changed since the service was installed:
-// a moved or replaced binary, a missing config, or credentials that no
-// longer match the config. It compares the installed unit's recorded spec
-// with this machine, not with what this caller would install.
-func (a *app) serviceDrift(h *host, spec service.Spec) []string {
+// a moved binary, a process older than the binary, a missing config, or
+// credentials that no longer match the config. It compares the installed
+// unit's recorded spec with this machine, not with what this caller would
+// install.
+func (a *app) serviceDrift(h *host, spec service.Spec, st service.State) []string {
 	var notes []string
+	if old := outdatedProcess(h, spec, st); old != "" {
+		notes = append(notes, old)
+	}
 	if self, err := h.executable(); err == nil && !sameFile(spec.Binary, self) {
 		if _, err := os.Stat(spec.Binary); err != nil {
 			notes = append(notes, fmt.Sprintf("the unit runs %s, which no longer exists", spec.Binary))
@@ -488,10 +494,14 @@ terminal, restarts if it stops, and starts again after a reboot.
           at login; logs go to ~/Library/Logs/ghsr/.
 
 Run install again after upgrading or moving ghsr or the config: it rewrites
-the unit and restarts the service if anything changed. A restart cancels
-running jobs, so install and restart refuse while jobs are running unless
-you pass --force. Pass --drain to install, restart or stop to let them finish
-first. ghsr logs shows its output.`,
+the unit, and restarts the service if the unit changed or the running
+process is an older ghsr. A restart cancels running jobs, so install and
+restart refuse while jobs are running unless you pass --force. Pass --drain
+to install, restart or stop to let them finish first. ghsr logs shows its
+output.
+
+A system unit needs a ghsr that only root (or the account the unit runs as)
+can change, such as one in /usr/local/bin.`,
 	}
 
 	var inst serviceOpts
@@ -521,6 +531,10 @@ first. ghsr logs shows its output.`,
 			if err := a.checkServiceConfig(h, m.Spec); err != nil {
 				return err
 			}
+			if err := checkServiceBinary(h, m.Spec); err != nil {
+				return fmt.Errorf("not installing a service that runs %s as %s: %w, so another account could replace what the service runs\n"+
+					"use a ghsr only root can change, for example in /usr/local/bin: %s", m.Spec.Binary, m.Spec.User, err, installDocs)
+			}
 			if printOnly {
 				data, err := m.Spec.Render()
 				if err != nil {
@@ -532,8 +546,9 @@ first. ghsr logs shows its output.`,
 			if m.Spec.Kind == service.KindSystemdSystem && h.euid != 0 {
 				return errors.New("a system unit needs root: run with sudo, or drop --system to install a user unit")
 			}
-			opts := service.InstallOptions{Start: !noStart, Restart: restartFlag}
 			st, _ := m.State(ctx)
+			outdated := outdatedProcess(h, m.Spec, st)
+			opts := service.InstallOptions{Start: !noStart, Restart: restartFlag || outdated != ""}
 			if !noStart && !st.Running && runsAsCaller(h, m.Spec) {
 				if pid, held := lockHolder(owner(m.Spec.Config)); held {
 					return fmt.Errorf("ghsr up is already running for this config (pid %d), probably in a terminal: stop it (Ctrl-C), then install the service", pid)
@@ -550,6 +565,12 @@ first. ghsr logs shows its output.`,
 				}
 			} else if installDrain.drain {
 				fmt.Fprintln(a.out, "note: --drain had nothing to do: this doesn't restart a running service")
+			}
+			switch {
+			case outdated != "" && noStart:
+				fmt.Fprintf(a.out, "note: %s, until: ghsr service restart\n", outdated)
+			case outdated != "":
+				fmt.Fprintf(a.out, "note: %s; restarting it\n", outdated)
 			}
 			notes, err := m.Install(ctx, opts)
 			for _, n := range notes {
@@ -651,6 +672,9 @@ first. ghsr logs shows its output.`,
 			state += fmt.Sprintf(", pid %d", st.PID)
 		}
 		fmt.Fprintf(a.out, "state:   %s\n", state)
+		if v, known := runningVersion(h, m.Spec, st); known && v != "" {
+			fmt.Fprintf(a.out, "version: %s\n", v)
+		}
 		if !st.Installed {
 			fmt.Fprintln(a.out, "install: ghsr service install")
 			return nil
@@ -659,7 +683,10 @@ first. ghsr logs shows its output.`,
 		if m.Spec.User != "" {
 			fmt.Fprintf(a.out, "as:      %s\n", m.Spec.User)
 		}
-		for _, d := range a.serviceDrift(h, m.Spec) {
+		if err := checkServiceBinary(h, m.Spec); isReplaceable(err) {
+			fmt.Fprintf(a.out, "warning: %v, so another account could replace what the service runs as %s; see ghsr doctor\n", err, m.Spec.User)
+		}
+		for _, d := range a.serviceDrift(h, m.Spec, st) {
 			fmt.Fprintf(a.out, "note:    %s; run ghsr service install again\n", d)
 		}
 		fmt.Fprintln(a.out, "logs:    ghsr logs -f"+a.nameFlag(m.Spec.Name)+systemFlag(h, m.Spec))
