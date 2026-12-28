@@ -104,6 +104,7 @@ machine, running as an unprivileged user with no access to your LAN.
 Get started:
   ghsr init                 create a GitHub App in your browser and write the config
   ghsr config init          or write a config for a credential you already have
+  ghsr runner add           serve another repository or organization
   ghsr config check         check the config, GitHub access and Docker
   ghsr up                   build the image and start serving jobs
   ghsr service install      or run it in the background, at boot
@@ -116,7 +117,7 @@ Get started:
 	root.SetFlagErrorFunc(func(_ *cobra.Command, err error) error { return usageError{err} })
 	root.PersistentFlags().StringVarP(&a.configPath, "config", "c", config.DefaultPath(), "config file: $GHSR_CONFIG, else ~/.config/ghsr/config.yaml ($XDG_CONFIG_HOME is honoured), or /etc/ghsr/config.yaml as root")
 	root.PersistentFlags().BoolVarP(&a.verbose, "verbose", "v", false, "debug logging")
-	root.AddCommand(a.initCmd(), a.upCmd(), a.downCmd(), a.statusCmd(), a.imageCmd(), a.configCmd(), a.serviceCmd(), a.logsCmd(), a.secretCmd(), a.doctorCmd(), a.versionCmd())
+	root.AddCommand(a.initCmd(), a.upCmd(), a.downCmd(), a.statusCmd(), a.imageCmd(), a.configCmd(), a.runnerCmd(), a.serviceCmd(), a.logsCmd(), a.secretCmd(), a.doctorCmd(), a.versionCmd())
 	return root
 }
 

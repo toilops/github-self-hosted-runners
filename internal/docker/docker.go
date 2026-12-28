@@ -446,6 +446,13 @@ func (d *CLI) RemoveForce(ctx context.Context, name string) {
 	_, _ = d.output(ctx, "rm", "--force", name)
 }
 
+// RunningJob reports whether a job container's runner has a job: the runner
+// starts a Runner.Worker process for each one.
+func (d *CLI) RunningJob(ctx context.Context, name string) (bool, error) {
+	out, err := d.output(ctx, "top", name)
+	return strings.Contains(out, "Runner.Worker"), err
+}
+
 // ImageInspect returns an image's ID and labels; ok is false if it doesn't
 // exist locally.
 func (d *CLI) ImageInspect(ctx context.Context, ref string) (string, map[string]string, bool, error) {

@@ -223,10 +223,6 @@ func rewriteConfigRef(configPath, file, ref string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	fi, err := os.Stat(configPath)
-	if err != nil {
-		return false, err
-	}
 	target, err := canonical(file)
 	if err != nil {
 		return false, err
@@ -256,31 +252,27 @@ func rewriteConfigRef(configPath, file, ref string) (bool, error) {
 	if _, err := config.Parse(out); err != nil {
 		return false, fmt.Errorf("the change would make the config invalid: %w", err)
 	}
-	tmp, err := os.CreateTemp(dir, ".config-*.yaml")
-	if err != nil {
+	if err := replaceConfig(configPath, data, out); err != nil {
 		return false, err
 	}
-	defer os.Remove(tmp.Name())
-	if _, err := tmp.Write(out); err != nil {
-		tmp.Close()
-		return false, err
+	return true, nil
+}
+
+// keepOwner gives f the owner and group fi has. Under sudo the new file
+// would be root's, and a service running as the original owner, or reading
+// the file through its group, couldn't read its config any more.
+func keepOwner(f *os.File, fi os.FileInfo) error {
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return nil
 	}
-	if err := tmp.Chmod(fi.Mode().Perm()); err != nil {
-		tmp.Close()
-		return false, err
+	if os.Geteuid() == 0 {
+		return f.Chown(int(st.Uid), int(st.Gid))
 	}
-	// Under sudo the new file would be root's; keep the original owner, or
-	// a service running as that account can't read its config any more.
-	if st, ok := fi.Sys().(*syscall.Stat_t); ok && os.Geteuid() == 0 {
-		if err := tmp.Chown(int(st.Uid), int(st.Gid)); err != nil {
-			tmp.Close()
-			return false, err
-		}
+	if err := f.Chown(-1, int(st.Gid)); err != nil && fi.Mode().Perm()&0o040 != 0 {
+		return fmt.Errorf("not writing %s: its group can read it, and you can't give the new file that group (%w); run this as a member of the group, or as root", fi.Name(), err)
 	}
-	if err := tmp.Close(); err != nil {
-		return false, err
-	}
-	return true, os.Rename(tmp.Name(), configPath)
+	return nil
 }
 
 func canonical(p string) (string, error) {

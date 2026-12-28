@@ -17,6 +17,7 @@ import (
 
 	"github.com/spf13/cobra"
 	"github.com/toilops/github-self-hosted-runners/internal/config"
+	"github.com/toilops/github-self-hosted-runners/internal/docker"
 	"github.com/toilops/github-self-hosted-runners/internal/secret"
 	"github.com/toilops/github-self-hosted-runners/internal/service"
 )
@@ -392,29 +393,55 @@ func poolRunnerName(pool string) *regexp.Regexp {
 }
 
 // busyJobs counts jobs the service's runners are running now, asking
-// GitHub. It is best effort: an error means "don't know".
+// GitHub, and Docker about pools the config no longer has. It is best
+// effort: an error means there may be more than it counted.
 func (a *app) busyJobs(ctx context.Context, h *host, spec service.Spec) (int, error) {
 	c, err := a.serviceConfig(h, spec)
 	if err != nil {
 		return 0, err
 	}
-	clientFor, err := a.clients(c)
-	if err != nil {
-		return 0, err
-	}
 	ctx, cancel := context.WithTimeout(ctx, checkTimeout)
 	defer cancel()
-	busy := 0
+	busy, dockerErr := a.busyDropped(ctx, c, owner(spec.Config))
+	clientFor, err := a.clients(c)
+	if err != nil {
+		return busy, err
+	}
 	for _, r := range c.Runners {
 		list, err := clientFor(r).ListRunners(ctx, r.Scope())
 		if err != nil {
-			return 0, err
+			return busy, err
 		}
 		re := poolRunnerName(r.Name)
 		for _, x := range list {
 			if x.Busy && re.MatchString(x.Name) {
 				busy++
 			}
+		}
+	}
+	return busy, dockerErr
+}
+
+// busyDropped counts jobs in pools that were removed from the config (or
+// renamed, or pointed elsewhere) since the running ghsr read it: it still
+// serves them, and a restart cancels their jobs. The config may no longer
+// have what it takes to ask GitHub about them, so this looks at the
+// containers. One that can't be looked into counts as busy.
+func (a *app) busyDropped(ctx context.Context, c *config.Config, own string) (int, error) {
+	cs, err := a.docker.ListManaged(ctx)
+	if err != nil {
+		return 0, err
+	}
+	busy := 0
+	for _, ct := range cs {
+		if ct.Labels[docker.LabelOwner] != own || ct.Labels[docker.LabelRole] != "job" || ct.Status != "running" ||
+			slices.ContainsFunc(c.Runners, func(r config.Runner) bool {
+				return r.Name == ct.Labels[docker.LabelRunner] && r.Scope() == ct.Labels[docker.LabelScope]
+			}) {
+			continue
+		}
+		if job, err := a.docker.RunningJob(ctx, ct.Name); job || err != nil {
+			busy++
 		}
 	}
 	return busy, nil
@@ -427,7 +454,7 @@ func (a *app) guardRestart(ctx context.Context, h *host, spec service.Spec, forc
 		return nil
 	}
 	n, err := a.busyJobs(ctx, h, spec)
-	if err != nil {
+	if err != nil && n == 0 {
 		fmt.Fprintf(a.errOut, "warning: couldn't check for running jobs (%v); any running now will be cancelled\n", err)
 		return nil
 	}

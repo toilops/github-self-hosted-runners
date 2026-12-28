@@ -36,6 +36,31 @@ Unknown keys are errors, so a typo doesn't quietly fall back to a default.
 Each pool needs a label of its own, so a workflow that asks only for
 `self-hosted` doesn't land on it by accident.
 
+## Adding and removing pools
+
+`ghsr runner` edits the `runners` list for you:
+
+```sh
+ghsr runner add --repo you/api --labels api
+ghsr runner add --org your-org --runner-group ghsr --labels your-org-ghsr
+ghsr runner list
+ghsr runner remove api
+```
+
+`add` uses the credential already in the config. Before it writes anything it
+checks that the credential can manage runners there. With a GitHub App it also
+looks up the App's installation on that account, and prints the link to fix it
+if the App isn't installed or lacks access. `--no-check` skips all of that, for
+when GitHub can't be reached or you can't read the credential.
+
+Only the pool's own lines change; your comments and layout stay. New pools get
+the default resource limits. A running ghsr picks the change up when it
+restarts. `ghsr service restart --drain` lets running jobs finish first,
+including those in a pool you just removed.
+
+Run these as the account that owns the config. For a service with a dedicated
+account that is, for example, `sudo -u ghsr ghsr runner add --repo you/api`.
+
 ## Public repositories
 
 ghsr refuses to serve a **public** repository, or an organization runner

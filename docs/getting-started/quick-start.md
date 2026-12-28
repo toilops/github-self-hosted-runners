@@ -59,6 +59,8 @@ allow public repositories ([why](../guides/configuration.md#public-repositories)
    ghsr logs -f
    ```
 
+To serve another repository or organization later, use
+[`ghsr runner add`](../guides/configuration.md#adding-and-removing-pools).
 
 ## Next
 

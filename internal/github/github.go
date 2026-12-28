@@ -513,6 +513,7 @@ type App struct {
 	HTMLURL string `json:"html_url"`
 	Owner   struct {
 		Login string `json:"login"`
+		Type  string `json:"type"`
 	} `json:"owner"`
 }
 
