@@ -97,7 +97,8 @@ allow public repositories ([why](https://toilops.github.io/github-self-hosted-ru
    runs-on: [self-hosted, app]
    ```
 
-   Ctrl-C cancels running jobs gracefully and removes the registrations.
+   Ctrl-C lets running jobs finish, removes the registrations and exits.
+   Press it again to cancel the jobs instead.
    Only one `ghsr up` runs per config file.
 
 4. **Run it in the background** once it works, so it keeps going without

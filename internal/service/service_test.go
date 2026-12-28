@@ -262,7 +262,7 @@ func TestSystemdUserLifecycle(t *testing.T) {
 	}
 
 	f.calls = nil
-	if err := m.Logs(ctx, io.Discard, io.Discard, 50, true); err != nil {
+	if err := m.Logs(ctx, io.Discard, io.Discard, LogOptions{Lines: 50, Follow: true}); err != nil {
 		t.Fatal(err)
 	}
 	if f.calls[0] != "journalctl --user --unit ghsr.service --lines 50 --no-pager --follow" {
@@ -457,7 +457,7 @@ func TestLaunchdLifecycle(t *testing.T) {
 	}
 
 	f.calls = nil
-	if err := m.Logs(ctx, io.Discard, io.Discard, 20, true); err != nil {
+	if err := m.Logs(ctx, io.Discard, io.Discard, LogOptions{Lines: 20, Follow: true}); err != nil {
 		t.Fatal(err)
 	}
 	if f.calls[0] != "tail -n 20 -F "+filepath.Join(home, "Library/Logs/ghsr/ghsr.log") {

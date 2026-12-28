@@ -224,11 +224,19 @@ func (c *Client) GenerateJITConfig(ctx context.Context, scope string, r JITReque
 // DeleteRunner removes a runner registration. A runner that is already
 // gone (404) is not an error.
 func (c *Client) DeleteRunner(ctx context.Context, scope string, id int64) error {
-	err := c.do(ctx, http.MethodDelete, fmt.Sprintf("/%s/actions/runners/%d", scope, id), nil, nil)
+	err := c.DeleteIdleRunner(ctx, scope, id)
 	if IsStatus(err, http.StatusNotFound) {
 		return nil
 	}
 	return err
+}
+
+// DeleteIdleRunner is DeleteRunner for a caller that needs to know whether
+// the runner was idle: only nil says so. GitHub answers 422 for a busy
+// runner, and 404 not only for a runner that is gone but also when the
+// credential has lost access, so a 404 is returned rather than ignored.
+func (c *Client) DeleteIdleRunner(ctx context.Context, scope string, id int64) error {
+	return c.do(ctx, http.MethodDelete, fmt.Sprintf("/%s/actions/runners/%d", scope, id), nil, nil)
 }
 
 // Runner is a registered runner as the list endpoint reports it.
