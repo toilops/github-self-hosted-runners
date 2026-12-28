@@ -4,6 +4,7 @@
 package supervisor
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -91,6 +92,8 @@ type Supervisor struct {
 	UpdateEvery  time.Duration
 	RetryEvery   time.Duration
 	RecheckEvery time.Duration
+	// PublicHold overrides publicHold (tests).
+	PublicHold time.Duration
 	// ReleaseRetry is the first wait between attempts to remove an idle
 	// runner while draining (tests).
 	ReleaseRetry time.Duration
@@ -111,6 +114,19 @@ type pool struct {
 // ErrUnsafe means a pool would serve public repositories without
 // allow_public.
 var ErrUnsafe = errors.New("unsafe to serve")
+
+// errHeld means a pool is safe to serve again, but was public too recently.
+var errHeld = errors.New("it was public, so jobs from forks may still be queued for it; to resume now, cancel them on GitHub and restart ghsr")
+
+// maxFailedChecks is how many visibility checks in a row may fail before a
+// pool stops taking jobs: about 15 minutes.
+const maxFailedChecks = 3
+
+// publicHold is how long a pool that was public stays paused after it is
+// first seen private again. A pull request from a fork may have queued a job
+// for it meanwhile, and GitHub keeps one waiting for a self-hosted runner
+// for up to 24 hours.
+const publicHold = 25 * time.Hour
 
 // Run serves every pool until ctx is cancelled, which cancels running jobs,
 // or until a drain (see Drain) has finished. A pool that can't be served is
@@ -309,10 +325,13 @@ func (s *Supervisor) checkSafe(ctx context.Context, p *pool) error {
 // have finished. While the pool can't be
 // served (p is nil and err says why, or it became public) it is paused, and
 // prepared again until that succeeds. Preparing includes the visibility
-// check, so an error there keeps the pool paused.
+// check, so an error there keeps the pool paused. A pool that was public is
+// held for a while longer; see publicHold.
 func (s *Supervisor) manage(ctx, accept context.Context, r config.Runner, p *pool, err error) {
 	log := s.Log.With("runner", r.Name)
 	failures, cleaned := 0, false
+	var wasPublic bool
+	var heldUntil time.Time // zero until a check passes after wasPublic
 	for {
 		if err == nil {
 			// Only once: a runner another machine has just registered for this
@@ -329,19 +348,96 @@ func (s *Supervisor) manage(ctx, accept context.Context, r config.Runner, p *poo
 		}
 		failures++
 		wait := s.recheckEvery()
-		if !errors.Is(err, ErrUnsafe) {
+		switch {
+		case errors.Is(err, ErrUnsafe):
+			wasPublic, heldUntil = true, time.Time{}
+			log.Error("runner pool paused: not taking jobs", "err", err, "retry_in", wait)
+		case errors.Is(err, errHeld):
+			wait = min(wait, time.Until(heldUntil))
+			log.Warn("runner pool still paused", "err", err, "resumes", heldUntil.Format(time.RFC3339))
+		default:
 			wait = s.backoff(failures, err)
+			log.Error("runner pool paused: not taking jobs", "err", err, "retry_in", wait)
 		}
-		log.Error("runner pool paused: not taking jobs", "err", err, "retry_in", wait)
 		select {
 		case <-accept.Done():
 			return
 		case <-time.After(wait):
 		}
-		if p, err = s.prepare(accept, r); err == nil {
-			log.Info("runner pool resumed")
+		p, err = s.prepare(accept, r)
+		if err != nil {
+			continue
+		}
+		if wasPublic && heldUntil.IsZero() {
+			heldUntil = time.Now().Add(cmp.Or(s.PublicHold, publicHold))
+		}
+		if time.Now().Before(heldUntil) {
+			err = errHeld
+			continue
+		}
+		wasPublic, heldUntil = false, time.Time{}
+		log.Info("runner pool resumed")
+	}
+}
+
+// gate lets a pool's slots take jobs while it is open. Closing it ends the
+// context they were given, which releases idle runners and leaves busy ones
+// to finish. It closes for good when parent ends.
+type gate struct {
+	parent context.Context
+	mu     sync.Mutex
+	accept context.Context // nil while closed
+	shut   context.CancelFunc
+	opened chan struct{} // closed by the next open
+}
+
+func newGate(parent context.Context) *gate {
+	g := &gate{parent: parent, opened: make(chan struct{})}
+	g.open()
+	return g
+}
+
+// open reports whether the gate was closed and now isn't.
+func (g *gate) open() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.accept != nil || g.parent.Err() != nil {
+		return false
+	}
+	g.accept, g.shut = context.WithCancel(g.parent)
+	close(g.opened)
+	g.opened = make(chan struct{})
+	return true
+}
+
+// close reports whether the gate was open.
+func (g *gate) close() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.accept == nil {
+		return false
+	}
+	g.shut()
+	g.accept = nil
+	return true
+}
+
+// wait blocks until the gate is open and returns a context that ends when it
+// closes, or nil once parent has ended.
+func (g *gate) wait() context.Context {
+	for g.parent.Err() == nil {
+		g.mu.Lock()
+		accept, opened := g.accept, g.opened
+		g.mu.Unlock()
+		if accept != nil {
+			return accept
+		}
+		select {
+		case <-g.parent.Done():
+		case <-opened:
 		}
 	}
+	return nil
 }
 
 // serve runs a pool's slots until ctx is cancelled, the pool becomes unsafe
@@ -351,15 +447,17 @@ func (s *Supervisor) serve(ctx, draining context.Context, p *pool) error {
 	ctx, stop := context.WithCancel(ctx)
 	accept, stopAccepting := context.WithCancel(ctx)
 	defer context.AfterFunc(draining, stopAccepting)()
+	g := newGate(accept)
+	defer g.close()
 	var wg sync.WaitGroup
 	for i := 1; i <= p.runner.Count; i++ {
-		wg.Go(func() { s.slot(ctx, accept, p, i) })
+		wg.Go(func() { s.slot(ctx, g, p, i) })
 	}
 	go func() {
 		wg.Wait()
 		stop() // the slots are done, so there is nothing left to watch
 	}()
-	err := s.watch(ctx, p)
+	err := s.watch(ctx, g, p)
 	stop()
 	wg.Wait()
 	return err
@@ -374,7 +472,11 @@ func (s *Supervisor) recheckEvery() time.Duration {
 
 // watch re-checks a pool's visibility every few minutes. It returns an
 // ErrUnsafe error once the pool became public, or nil when ctx is cancelled.
-func (s *Supervisor) watch(ctx context.Context, p *pool) error {
+// When maxFailedChecks in a row fail it closes the gate, because the pool may
+// be public by now, and opens it again after a check passes.
+func (s *Supervisor) watch(ctx context.Context, g *gate, p *pool) error {
+	log := s.Log.With("runner", p.runner.Name)
+	failed := 0
 	t := time.NewTicker(s.recheckEvery())
 	defer t.Stop()
 	for {
@@ -385,12 +487,26 @@ func (s *Supervisor) watch(ctx context.Context, p *pool) error {
 		}
 		err := s.checkSafe(ctx, p)
 		if errors.Is(err, ErrUnsafe) {
-			s.Log.Error("stopping runner pool", "runner", p.runner.Name, "err", err)
+			log.Error("stopping runner pool", "err", err)
 			return err
 		}
-		if err != nil && ctx.Err() == nil {
-			s.Log.Warn("could not re-check visibility", "runner", p.runner.Name, "err", err)
+		if ctx.Err() != nil {
+			return nil
 		}
+		if err == nil {
+			failed = 0
+			if g.open() {
+				log.Info("runner pool resumed")
+			}
+			continue
+		}
+		failed++
+		if failed < maxFailedChecks {
+			log.Warn("could not re-check visibility", "err", err)
+			continue
+		}
+		g.close()
+		log.Error("runner pool paused: taking no new jobs until its visibility can be checked; running jobs finish", "err", err, "failed_checks", failed)
 	}
 }
 
@@ -445,13 +561,17 @@ func (s *Supervisor) labels(p *pool, role string) map[string]string {
 	}
 }
 
-// slot runs one runner after another until accept, which is derived from
-// ctx, ends.
-func (s *Supervisor) slot(ctx, accept context.Context, p *pool, n int) {
+// slot runs one runner after another while the gate is open, until it closes
+// for good.
+func (s *Supervisor) slot(ctx context.Context, g *gate, p *pool, n int) {
 	container := fmt.Sprintf("ghsr-%s-%d", p.runner.Name, n)
 	log := s.Log.With("runner", p.runner.Name, "slot", n)
 	failures := 0
-	for accept.Err() == nil {
+	for {
+		accept := g.wait()
+		if accept == nil {
+			return
+		}
 		err := s.once(ctx, accept, p, container, log)
 		if ctx.Err() != nil {
 			return
@@ -464,14 +584,13 @@ func (s *Supervisor) slot(ctx, accept context.Context, p *pool, n int) {
 			if !errors.Is(err, context.Canceled) {
 				log.Error("runner failed", "err", err)
 			}
-			return
+			continue
 		}
 		failures++
 		wait := s.backoff(failures, err)
 		log.Error("runner failed", "err", err, "retry_in", wait)
 		select {
 		case <-accept.Done():
-			return
 		case <-time.After(wait):
 		}
 	}

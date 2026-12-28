@@ -69,12 +69,18 @@ group that allows public repositories, unless the runner sets
 `allow_public: true`: anyone who can open a pull request from a fork could
 run code on your machine. It checks at start and every five minutes, and
 pauses a pool whose repository or group becomes public, cancelling its
-running jobs. The pool resumes by itself once a check shows it is private
-again.
+running jobs.
 
-- If a check fails because GitHub can't be asked, a paused pool stays paused,
-  and a pool that is serving keeps serving.
-- Before you make a repository private again, cancel any runs that were queued
-  while it was public. A resumed pool may otherwise pick them up.
+- **Going private again:** a pull request from a fork may have queued jobs
+  while the repository was public, and GitHub keeps them waiting for up to 24
+  hours. So the pool stays paused for 25 hours after ghsr first sees it
+  private again, then resumes by itself. To resume it sooner, cancel those
+  runs on GitHub, then restart ghsr.
+- **Any restart ends that wait**, including a reboot. Cancel the queued runs
+  before you make the repository private.
+- **When GitHub can't be asked**, a paused pool stays paused. A pool that is
+  serving stops taking jobs after three failed checks in a row, about 15
+  minutes. Running jobs finish, and it resumes after the next check that
+  passes.
 - If no pool can be served when ghsr starts, `ghsr up` exits with an error
   instead of pausing. A background service is then restarted until one can.

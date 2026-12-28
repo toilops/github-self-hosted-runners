@@ -30,12 +30,14 @@ them too).
 
 **A runner pool is paused.** ghsr can't serve that pool, so it keeps the
 others running and retries: every five minutes for a public repository or
-runner group, sooner for other errors. `ghsr status` and `ghsr doctor` say
-why, and the log repeats the reason at each retry. If no pool can start,
+runner group, or one whose visibility can't be checked, and sooner for other
+errors. `ghsr status` and `ghsr doctor` say why, and the log repeats the
+reason at each retry. If no pool can start,
 `ghsr up` exits with an error instead.
 
 **A pool is paused: public repository.** The repository is public, or the
-organization runner group allows public repositories. See
+organization runner group allows public repositories, or did until recently:
+the pool stays paused for 25 hours after it is private again. See
 [Public repositories](configuration.md#public-repositories).
 
 **The firewall can't be enforced.** ghsr checks the per-job rules load
