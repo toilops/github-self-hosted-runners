@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -31,6 +32,9 @@ func TestParseDefaults(t *testing.T) {
 	}
 	if !c.Network.FirewallEnabled() {
 		t.Error("firewall should default on")
+	}
+	if c.UsesDind() {
+		t.Error("docker should default off")
 	}
 	ui, org := c.Runners[0], c.Runners[1]
 	if ui.Count != 1 || ui.Resources.CPUs != "2" || ui.Resources.Memory != "4g" || ui.Resources.PidsLimit != DefaultPidsLimit || ui.Resources.MaxJob() != 6*time.Hour {
@@ -82,6 +86,9 @@ func TestParseErrors(t *testing.T) {
 		"max job":       {"auth: {token: {env: X}}\nrunners: [{name: a, repository: o/r, labels: [l], resources: {max_job_duration: 5s}}]", "max_job_duration"},
 		"disk":          {"auth: {token: {env: X}}\nrunners: [{name: a, repository: o/r, labels: [l], resources: {disk: big}}]", "disk"},
 		"block":         {"auth: {token: {env: X}}\nnetwork: {block: [10.0.0.1]}\nrunners: [{name: a, repository: o/r, labels: [l]}]", "CIDR"},
+		"docker":        {"auth: {token: {env: X}}\nrunners: [{name: a, repository: o/r, labels: [l], docker: socket}]", "off or dind"},
+		"docker public": {"auth: {token: {env: X}}\nrunners: [{name: a, repository: o/r, labels: [l], docker: dind, allow_public: true}]", "allow_public"},
+		"docker disk":   {"auth: {token: {env: X}}\nrunners: [{name: a, repository: o/r, labels: [l], docker: dind, resources: {disk: 20g}}]", "can't be enforced"},
 		"bad memory":    {"auth: {token: {env: X}}\nrunners: [{name: a, repository: o/r, labels: [l], resources: {memory: lots}}]", "memory"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -158,6 +165,46 @@ func TestSecrets(t *testing.T) {
 	} {
 		if _, err := Parse([]byte(bad + runners)); err == nil {
 			t.Errorf("accepted %s", bad)
+		}
+	}
+}
+
+func TestEffectiveRoundTrips(t *testing.T) {
+	for name, in := range map[string]string{
+		"defaults": "auth: {token: {env: T}}\nrunners: [{name: a, repository: o/r, labels: [x]}]",
+		"everything set": `
+auth: {github_app: {app_id: 1, private_key_secret: "keychain:k"}}
+image: {runner_version: v2.339.0, extra: ./x.Dockerfile, min_age: 0s}
+network: {firewall: false, allow_dns: [10.0.0.1], block: [203.0.113.0/24]}
+runners: [{name: a, organization: o, runner_group: "123", installation_id: 5, count: 3, labels: ["1.0", x], allow_public: true, resources: {disk: 20g, cpus: "0.5"}}]`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			c, err := Parse([]byte(in))
+			if err != nil {
+				t.Fatal(err)
+			}
+			out, err := c.Effective()
+			if err != nil {
+				t.Fatal(err)
+			}
+			again, err := Parse(out)
+			if err != nil {
+				t.Fatalf("%v\n%s", err, out)
+			}
+			firewall := c.Network.FirewallEnabled()
+			c.Network.Firewall = &firewall
+			if !reflect.DeepEqual(c, again) {
+				t.Errorf("got %+v\nwant %+v\n%s", again, c, out)
+			}
+		})
+	}
+}
+
+func TestAPIURLWithPassword(t *testing.T) {
+	for _, u := range []string{"https://user:s3cret@ghe.example/api/v3", "https://user:s3cret@ghe.example:x/"} {
+		_, err := Parse([]byte("api_url: " + u + "\nauth: {token: {env: T}}\nrunners: [{name: a, repository: o/r, labels: [x]}]"))
+		if err == nil || !strings.Contains(err.Error(), "api_url") || strings.Contains(err.Error(), "s3cret") {
+			t.Errorf("%s: %v", u, err)
 		}
 	}
 }

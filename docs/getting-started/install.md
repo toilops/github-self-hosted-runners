@@ -4,7 +4,35 @@ ghsr is one static binary for Linux and macOS, on amd64 and arm64. It needs
 the `docker` CLI and a Docker engine it can reach (Docker Engine, rootless
 Docker, Docker Desktop, OrbStack or Colima).
 
-## From a release
+## Install script
+
+```sh
+curl --proto '=https' --tlsv1.2 -fsSL https://github.com/toilops/github-self-hosted-runners/releases/latest/download/install.sh | sh
+```
+
+It picks the archive for your platform, checks it against the release's
+checksums, and puts `ghsr` in `/usr/local/bin`, with `sudo` if that needs
+it. If [cosign](https://docs.sigstore.dev/) is installed (version 3, or a
+recent 2) it also checks the signature on the checksums, which proves who
+published them; without cosign it says so and goes by the checksums alone. If a check fails, it installs
+nothing.
+
+To choose the version or the directory, or to fail when the signature can't
+be checked:
+
+```sh
+curl --proto '=https' --tlsv1.2 -fsSL https://github.com/toilops/github-self-hosted-runners/releases/latest/download/install.sh |
+  GHSR_VERSION=0.2.0 GHSR_INSTALL_DIR=~/.local/bin GHSR_REQUIRE_SIGNATURE=1 sh
+```
+
+!!! note "System services on Linux"
+
+    A system service (`sudo ghsr service install`) needs a ghsr that only
+    root can change, or whoever can change it becomes root. One in
+    `~/.local/bin` belongs to your user, so ghsr refuses it there: use the
+    script's default directory. Your own user service can use either.
+
+## By hand
 
 Download the archive for your platform from the
 [releases page](https://github.com/toilops/github-self-hosted-runners/releases),
@@ -17,7 +45,7 @@ with the checksums file and its signature bundle:
 | `ghsr_<version>_SHA256SUMS.sigstore.json` | cosign signature over the checksums |
 
 ```sh
-V=0.1.0          # the release you want
+V=$(gh release view --repo toilops/github-self-hosted-runners --json tagName --jq '.tagName[1:]')   # the latest, or e.g. V=0.1.1
 OS=linux         # or darwin
 ARCH=amd64       # or arm64
 gh release download "v${V}" --repo toilops/github-self-hosted-runners \
@@ -61,11 +89,15 @@ This builds from source; `ghsr version` then reports the module version.
 
 ## Upgrading
 
-Replace the binary the same way. If ghsr runs as a service, run
-`ghsr service install` again afterwards: it rewrites the unit for the new
-binary and restarts the service only if the unit changed, and refuses
-while jobs are running unless you pass `--drain` (let them finish first) or
-`--force` (cancel them)
+`ghsr doctor` says when a newer release is out. Install it the same way as
+the first time.
+
+If ghsr runs as a service, the old version keeps running until the service
+restarts, so run `ghsr service install` again afterwards. It restarts the
+service if the running process is an older ghsr or the unit changed, and
+refuses while jobs are running unless you pass `--drain` (let them finish
+first) or `--force` (cancel them). Until then, `ghsr service status` and
+`ghsr doctor` say the running version is behind
 ([Running in the background](../guides/service.md)).
 
 ## Shell completion

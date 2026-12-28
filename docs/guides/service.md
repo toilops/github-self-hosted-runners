@@ -21,7 +21,7 @@ again until it is. On stop it gets two minutes to cancel running jobs and
 remove their registrations.
 
 ```sh
-ghsr service status            # installed? running? pid
+ghsr service status            # installed? running? pid, version
 ghsr status                    # what each runner is doing
 ghsr logs -f                   # follow its output, job logs included
 ghsr service restart --drain   # e.g. after editing the config
@@ -75,14 +75,16 @@ That shows the pool's job output and what ghsr logged about it. With
 ## Upgrading and restarting
 
 After upgrading or moving `ghsr` or the config, run `ghsr service install`
-again: it rewrites the unit and restarts the service only if the unit
-changed (`--restart` restarts anyway). A restart cancels running jobs, so
-`install` and `service restart` check GitHub first and refuse while any of
-this config's runners is busy: pass `--drain` to let the jobs finish first,
-or `--force` to cancel them. `ghsr service status` and `ghsr doctor` read the
-installed unit and tell you when the binary it runs is gone or replaced, or
-its config is missing. `ghsr service install --print` shows the unit without
-installing it.
+again: it rewrites the unit and restarts the service if the unit changed or
+the running process is an older ghsr (`--restart` restarts anyway). A
+restart cancels running jobs, so `install` and `service restart` check
+GitHub first and refuse while any of this config's runners is busy: pass
+`--drain` to let the jobs finish first, or `--force` to cancel them. `ghsr service status` and `ghsr doctor` read the
+installed unit and tell you when the binary it runs is gone, its config is
+missing, or the running process is older than the installed ghsr. Only the
+account the service runs as (and root) can see the running version, so use
+`sudo` for a root service. `ghsr service install --print` shows the unit
+without installing it.
 
 ## Letting jobs finish first
 
@@ -140,6 +142,10 @@ sudo -u ghsr ghsr config init ...          # writes ~ghsr/.config/ghsr/config.ya
 sudo ghsr service install --system --user ghsr
 ghsr logs -f --system                      # needs the systemd-journal or adm group, or sudo
 ```
+
+The `ghsr` it runs must be one that only root or that account can change,
+such as `/usr/local/bin/ghsr`; `install` refuses any other, and `ghsr
+doctor` reports a unit that was installed with one.
 
 The system unit is `/etc/systemd/system/ghsr.service`, starts at boot after
 Docker, and uses `~ghsr/.config/ghsr/config.yaml` unless you pass `-c`.

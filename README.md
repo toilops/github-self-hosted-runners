@@ -54,9 +54,8 @@ credential that can manage runners ([Credentials](https://toilops.github.io/gith
 repository must be private, or the organization runner group must not
 allow public repositories ([why](https://toilops.github.io/github-self-hosted-runners/guides/configuration/#public-repositories)).
 
-1. **Install ghsr.** Download the archive for your OS and architecture from
-   the [releases](https://github.com/toilops/github-self-hosted-runners/releases)
-   (verify it: [Install → Verify it](https://toilops.github.io/github-self-hosted-runners/getting-started/install/#verify-it)), or with Go:
+1. **Install ghsr.** [Install](https://toilops.github.io/github-self-hosted-runners/getting-started/install/)
+   has the ways to get a signed release and verify it. Or build it with Go:
 
    ```sh
    go install github.com/toilops/github-self-hosted-runners/cmd/ghsr@latest

@@ -6,7 +6,8 @@ edit_url: https://github.com/toilops/github-self-hosted-runners/edit/main/exampl
 
 `~/.config/ghsr/config.yaml` by default (`$XDG_CONFIG_HOME` is honoured),
 `/etc/ghsr/config.yaml` when running as root, or `-c` / `$GHSR_CONFIG`.
-`ghsr config path` prints the one in use. Unknown keys are errors.
+`ghsr config path` prints the one in use, and `ghsr config show` prints it
+with every default filled in. Unknown keys are errors.
 
 Every setting, with its default
 ([`examples/config.yaml`](https://github.com/toilops/github-self-hosted-runners/blob/main/examples/config.yaml)):

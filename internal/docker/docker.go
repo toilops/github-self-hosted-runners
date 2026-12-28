@@ -29,7 +29,7 @@ const (
 	LabelRunnerID   = "dev.ghsr.runner-id"   // GitHub's ID for the runner
 	LabelRunnerName = "dev.ghsr.runner-name" // its name on GitHub
 	LabelScope      = "dev.ghsr.scope"
-	LabelRole       = "dev.ghsr.role" // job or net
+	LabelRole       = "dev.ghsr.role" // job, net or docker
 )
 
 // CLI runs docker commands.
@@ -72,6 +72,15 @@ type Info struct {
 	OSType          string `json:"OSType"`
 	Architecture    string `json:"Architecture"`
 	SecurityOptions []string
+	CgroupVersion   string
+}
+
+// UserNamespaced reports whether the daemon itself runs containers in a user
+// namespace (rootless Docker, or userns-remap).
+func (i Info) UserNamespaced() bool {
+	return slices.ContainsFunc(i.SecurityOptions, func(o string) bool {
+		return strings.HasPrefix(o, "name=rootless") || strings.HasPrefix(o, "name=userns")
+	})
 }
 
 // RunnerArch maps the daemon architecture to the runner's label (x64, arm64).
@@ -195,6 +204,12 @@ type RunSpec struct {
 	TmpSize   string
 	PidsLimit int
 	Disk      string
+	// Volumes are named volumes to mount: name -> path. Only jobs with a
+	// Docker sidecar have any.
+	Volumes map[string]string
+	// DockerHost is the job's DOCKER_HOST. Not in Env: that would point the
+	// docker CLI ghsr runs at it too.
+	DockerHost string
 	// MaxDuration stops the container after this long.
 	MaxDuration time.Duration
 }
@@ -226,6 +241,12 @@ func (s RunSpec) Args() []string {
 	}
 	for _, k := range sortedKeys(s.Env) {
 		args = append(args, "-e", k)
+	}
+	if s.DockerHost != "" {
+		args = append(args, "-e", "DOCKER_HOST="+s.DockerHost)
+	}
+	for _, k := range sortedKeys(s.Volumes) {
+		args = append(args, "--volume", k+":"+s.Volumes[k])
 	}
 	return append(args, s.Image)
 }
@@ -374,7 +395,8 @@ type Container struct {
 	Labels  map[string]string
 }
 
-// ListManaged lists ghsr containers (running or not).
+// ListManaged lists ghsr containers (running or not), jobs first: a job
+// uses its sidecar's volumes, so it has to be removed before the sidecar.
 func (d *CLI) ListManaged(ctx context.Context) ([]Container, error) {
 	ids, err := d.output(ctx, "ps", "--all", "--quiet", "--filter", "label="+LabelManaged+"=true")
 	if err != nil || ids == "" {
@@ -402,6 +424,13 @@ func (d *CLI) ListManaged(ctx context.Context) ([]Container, error) {
 		}
 		cs = append(cs, Container{Name: strings.TrimPrefix(raw.Name, "/"), Status: raw.State.Status, Started: raw.State.StartedAt, Labels: raw.Config.Labels})
 	}
+	rank := func(c Container) int {
+		if c.Labels[LabelRole] == "job" {
+			return 0
+		}
+		return 1
+	}
+	slices.SortStableFunc(cs, func(a, b Container) int { return rank(a) - rank(b) })
 	return cs, nil
 }
 
@@ -441,9 +470,9 @@ func (d *CLI) Stop(ctx context.Context, name string) error {
 	return err
 }
 
-// RemoveForce removes a container if it exists.
+// RemoveForce removes a container, and its anonymous volumes, if it exists.
 func (d *CLI) RemoveForce(ctx context.Context, name string) {
-	_, _ = d.output(ctx, "rm", "--force", name)
+	_, _ = d.output(ctx, "rm", "--force", "--volumes", name)
 }
 
 // RunningJob reports whether a job container's runner has a job: the runner

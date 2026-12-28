@@ -25,6 +25,7 @@ if [ ! -e /proc/sys/net/ipv6 ]; then say "ipv6 off (no kernel support)"
 elif [ "$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6)" = 1 ]; then say "ipv6 off (disabled)"
 else say "ipv6 ON"; fi
 case "$*" in
+  *dockerjob*) ./docker-job.sh "$*"; say "job done"; exit 0 ;;
   *sleep*) trap 'say "got SIGTERM"; exit 143' TERM; say "waiting for a job"; sleep 300 & wait; exit 0 ;;
   *slowjob*) trap 'say "got SIGTERM"; exit 143' TERM; say "working"; sleep 15 & wait ;;
 esac

@@ -331,6 +331,16 @@ func (c *Client) ReleaseByTag(ctx context.Context, repo, tag string) (*Release, 
 	return &r, nil
 }
 
+// LatestRelease fetches owner/repo's newest full release (not a draft or
+// pre-release).
+func (c *Client) LatestRelease(ctx context.Context, repo string) (*Release, error) {
+	var r Release
+	if err := c.do(ctx, http.MethodGet, "/repos/"+repo+"/releases/latest", nil, &r); err != nil {
+		return nil, err
+	}
+	return &r, nil
+}
+
 // AppTokenSource mints and caches GitHub App installation tokens.
 type AppTokenSource struct {
 	client         *Client

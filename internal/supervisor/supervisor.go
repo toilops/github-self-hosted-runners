@@ -43,6 +43,8 @@ type Docker interface {
 	Run(ctx context.Context, s docker.RunSpec, out io.Writer) (docker.Result, error)
 	ListManaged(ctx context.Context) ([]docker.Container, error)
 	RemoveForce(ctx context.Context, name string)
+	StartSidecar(ctx context.Context, s docker.SidecarSpec) (*docker.Sidecar, error)
+	RemoveVolumes(ctx context.Context, owner string) error
 }
 
 // Firewall confines one job's network namespace.
@@ -54,6 +56,7 @@ type Firewall interface {
 type Images interface {
 	Current() string
 	Resolve(ctx context.Context) (string, error)
+	ResolveDind(ctx context.Context) (runner, sidecar string, err error)
 	CurrentVersion(ctx context.Context) (string, error)
 	Latest(ctx context.Context, current string) (image.Candidate, error)
 	Ensure(ctx context.Context, version string) (bool, error)
@@ -85,8 +88,9 @@ type Supervisor struct {
 	Version string
 	// Backoff after a failed job start. Tests shorten it.
 	Backoff time.Duration
-	// UpdateEvery and RecheckEvery override the timers (tests).
+	// UpdateEvery, RetryEvery and RecheckEvery override the timers (tests).
 	UpdateEvery  time.Duration
+	RetryEvery   time.Duration
 	RecheckEvery time.Duration
 	// PublicHold overrides publicHold (tests).
 	PublicHold time.Duration
@@ -156,12 +160,14 @@ func (s *Supervisor) run(ctx, accept context.Context) error {
 	if err := s.cleanLeftovers(accept); err != nil {
 		return err
 	}
+	buildFailed := false
 	if s.Version != "" {
 		if _, err := s.Images.Ensure(accept, s.Version); err != nil {
 			cur, cerr := s.Images.CurrentVersion(accept)
 			if cerr != nil || cur == "" {
 				return err
 			}
+			buildFailed = true
 			s.Log.Error("building the runner image failed; keeping the current one", "current", cur, "wanted", s.Version, "err", err)
 		}
 	}
@@ -198,8 +204,8 @@ func (s *Supervisor) run(ctx, accept context.Context) error {
 	for i, r := range s.Config.Runners {
 		wg.Go(func() { s.manage(ctx, accept, r, pools[i], errs[i]) })
 	}
-	if every := s.updateInterval(); every > 0 {
-		wg.Go(func() { s.autoUpdate(accept, every) })
+	if every := s.updateInterval(); every > 0 || buildFailed {
+		wg.Go(func() { s.autoUpdate(accept, every, buildFailed) })
 	}
 	wg.Wait()
 	return nil
@@ -225,6 +231,9 @@ func (s *Supervisor) cleanLeftovers(ctx context.Context) error {
 		case ours[c.Labels[docker.LabelRunner]]:
 			return fmt.Errorf("container %s for runner %q belongs to another ghsr instance on this Docker; stop that one first (or rename this runner)", c.Name, c.Labels[docker.LabelRunner])
 		}
+	}
+	if err := s.Docker.RemoveVolumes(ctx, s.Owner); err != nil {
+		s.Log.Warn("cleaning up after an earlier run", "err", err)
 	}
 	return nil
 }
@@ -590,7 +599,13 @@ func (s *Supervisor) slot(ctx context.Context, g *gate, p *pool, n int) {
 // once registers one runner and runs one container to completion. If accept
 // ends first, an idle runner is removed and a busy one finishes its job.
 func (s *Supervisor) once(ctx, accept context.Context, p *pool, container string, log *slog.Logger) error {
-	img, err := s.Images.Resolve(ctx)
+	var img, sidecarImg string
+	var err error
+	if p.runner.DockerDind() {
+		img, sidecarImg, err = s.Images.ResolveDind(ctx)
+	} else {
+		img, err = s.Images.Resolve(ctx)
+	}
 	if err != nil {
 		return err
 	}
@@ -602,6 +617,19 @@ func (s *Supervisor) once(ctx, accept context.Context, p *pool, container string
 		}
 		defer cleanup()
 		jobNet = n
+	}
+	// Before registering: a runner that can't offer Docker takes no jobs.
+	var sidecar *docker.Sidecar
+	if p.runner.DockerDind() {
+		sidecar, jobNet, err = s.startSidecar(ctx, p, container+"-docker", sidecarImg, jobNet)
+		if err != nil {
+			return fmt.Errorf("docker: dind: %w", err)
+		}
+		defer func() {
+			if err := sidecar.Remove(); err != nil {
+				log.Error("cleaning up the job's Docker daemon", "err", err)
+			}
+		}()
 	}
 
 	if accept.Err() != nil {
@@ -630,34 +658,51 @@ func (s *Supervisor) once(ctx, accept context.Context, p *pool, container string
 		Disk:        res.Disk,
 		MaxDuration: res.MaxJob(),
 	}
+	if sidecar != nil {
+		spec.Volumes = sidecar.Volumes
+		spec.DockerHost = docker.SidecarHost
+	}
 	var job JobLog
 	out := &prefixWriter{w: s.JobOutput, prefix: container + " | ", line: func(l string) {
 		if job.Observe(l) {
 			log.Info("job started", "name", reg.Name, "id", reg.ID, "job", job.Job)
 		}
 	}}
-	// jobCtx also ends when a drain has removed this runner while idle.
-	jobCtx, stopJob := context.WithCancel(ctx)
-	defer stopJob()
+	// jobCtx also ends when a drain has removed this runner while idle, or
+	// when its Docker daemon died: such a runner must not take a job, or go on
+	// with one. The slot then starts again with a new daemon.
+	jobCtx, stopJob := context.WithCancelCause(ctx)
+	defer stopJob(nil)
+	if sidecar != nil {
+		go func() {
+			if err := sidecar.Wait(jobCtx); err != nil {
+				stopJob(fmt.Errorf("the job's Docker daemon stopped: %w", err))
+			}
+		}()
+	}
 	released := make(chan bool, 1)
 	go func() {
 		ok := s.releaseIdle(jobCtx, accept, p, reg.ID, log)
 		if ok {
-			stopJob()
+			stopJob(nil)
 		}
 		released <- ok
 	}()
 	result, runErr := s.Docker.Run(jobCtx, spec, out)
 	out.Flush()
-	stopJob()
+	stopJob(nil) // no effect if the daemon died first
 	wasIdle := <-released
+	var daemonErr error
+	if err := context.Cause(jobCtx); ctx.Err() == nil && !errors.Is(err, context.Canceled) {
+		daemonErr = err
+	}
 	if job.Job != "" {
 		log = log.With("job", job.Job)
 	}
 
 	// A clean exit means the job ran and GitHub removed the ephemeral
 	// registration. Anything else (a crash, a stop, a timeout) may leave it.
-	if !wasIdle && (result.ExitCode != 0 || runErr != nil || result.TimedOut || ctx.Err() != nil) {
+	if !wasIdle && (result.ExitCode != 0 || runErr != nil || result.TimedOut || ctx.Err() != nil || daemonErr != nil) {
 		dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		if err := p.gh.DeleteRunner(dctx, p.runner.Scope(), reg.ID); err != nil && !github.IsStatus(err, http.StatusUnprocessableEntity) {
 			log.Warn("could not remove runner registration", "id", reg.ID, "err", err)
@@ -665,6 +710,8 @@ func (s *Supervisor) once(ctx, accept context.Context, p *pool, container string
 		cancel()
 	}
 	switch {
+	case daemonErr != nil:
+		err = daemonErr
 	case runErr != nil:
 		err = fmt.Errorf("container: %w", runErr)
 	case wasIdle:
@@ -692,6 +739,33 @@ func (s *Supervisor) once(ctx, accept context.Context, p *pool, container string
 	}
 	log.Info("job finished", attrs...)
 	return nil
+}
+
+// startSidecar starts one job's Docker daemon on jobNet and returns the
+// network the job must join. The two share a network namespace, so ports
+// that containers publish are on the job's localhost, as on GitHub-hosted
+// runners. With the firewall on that is the holder's namespace, whose rules
+// then apply to everything the daemon and its containers send.
+func (s *Supervisor) startSidecar(ctx context.Context, p *pool, name, img, jobNet string) (*docker.Sidecar, string, error) {
+	res := p.runner.Resources
+	sc, err := s.Docker.StartSidecar(ctx, docker.SidecarSpec{
+		Name:      name,
+		Image:     img,
+		Network:   jobNet,
+		Labels:    s.labels(p, "docker"),
+		CPUs:      res.CPUs,
+		Memory:    res.Memory,
+		PidsLimit: res.PidsLimit,
+
+		MaxDuration: res.MaxJob(),
+	})
+	if err != nil {
+		return nil, "", err
+	}
+	if s.Firewall == nil {
+		jobNet = "container:" + name
+	}
+	return sc, jobNet, nil
 }
 
 // releaseIdle waits for a drain, then deletes the runner's registration and
@@ -789,9 +863,23 @@ func (s *Supervisor) register(ctx, accept context.Context, p *pool) (*github.JIT
 
 // autoUpdate checks for a newer runner release on a timer (sooner after a
 // failure) and rebuilds the image; the next job of every slot starts from
-// it, and old images are pruned.
-func (s *Supervisor) autoUpdate(ctx context.Context, every time.Duration) {
+// it, and old images are pruned. With every 0 (updates are off) it only
+// retries the failed startup build, until that works.
+func (s *Supervisor) autoUpdate(ctx context.Context, every time.Duration, failed bool) {
+	retry := s.RetryEvery
+	if retry == 0 {
+		retry = time.Hour
+	}
+	update := s.updateOnce
+	if every == 0 {
+		update = func(ctx context.Context) error { return s.ensure(ctx, s.Version) }
+	} else {
+		retry = min(every, retry)
+	}
 	wait := every
+	if failed {
+		wait = retry
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -799,9 +887,11 @@ func (s *Supervisor) autoUpdate(ctx context.Context, every time.Duration) {
 		case <-time.After(wait):
 		}
 		wait = every
-		if err := s.updateOnce(ctx); err != nil && ctx.Err() == nil {
-			wait = min(every, time.Hour)
+		if err := update(ctx); err != nil && ctx.Err() == nil {
+			wait = retry
 			s.Log.Error("runner image update failed; keeping the current image", "err", err, "retry_in", wait)
+		} else if every == 0 {
+			return
 		}
 	}
 }
@@ -818,15 +908,25 @@ func (s *Supervisor) updateOnce(ctx context.Context) error {
 	if c.Note != "" {
 		s.Log.Info("runner update check", "note", c.Note)
 	}
-	if c.Version == "" || c.Version == cur {
-		return nil
+	// Also when the version is unchanged: an earlier build may have failed,
+	// for the version this ghsr ships or for the Docker sidecar.
+	v := c.Version
+	if v == "" {
+		v = cur
 	}
-	built, err := s.Images.Ensure(ctx, c.Version)
+	if s.Version != "" && image.CompareVersions(s.Version, v) > 0 {
+		v = s.Version
+	}
+	return s.ensure(ctx, v)
+}
+
+func (s *Supervisor) ensure(ctx context.Context, version string) error {
+	built, err := s.Images.Ensure(ctx, version)
 	if err != nil {
 		return err
 	}
 	if built {
-		s.Log.Info("runner image updated; new jobs use it", "version", c.Version)
+		s.Log.Info("runner image updated; new jobs use it", "version", version)
 		if removed, err := s.Images.Prune(ctx); err == nil && len(removed) > 0 {
 			s.Log.Info("removed old runner images", "images", strings.Join(removed, ","))
 		}

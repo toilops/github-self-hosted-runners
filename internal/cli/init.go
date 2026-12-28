@@ -35,6 +35,7 @@ const storeFile = "file"
 
 type guidedOpts struct {
 	repo, org  string
+	group      string
 	name       string
 	labels     string
 	count      int
@@ -102,7 +103,7 @@ App manager).
 Browser on another computer (ghsr on a server over SSH)? Forward the port
 from that computer while ghsr waits; it prints the command.`,
 		Example: `  ghsr init --repo you/app
-  ghsr init --org your-org --labels linux,docker
+  ghsr init --org your-org --runner-group ghsr --labels linux,docker
   sudo ghsr init --repo you/app          # Linux system service: key in systemd credentials`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error { return a.guidedInit(cmd.Context(), o) },
@@ -110,6 +111,7 @@ from that computer while ghsr waits; it prints the command.`,
 	f := cmd.Flags()
 	f.StringVar(&o.repo, "repo", "", "repository to serve (owner/name)")
 	f.StringVar(&o.org, "org", "", "organization to serve")
+	f.StringVar(&o.group, "runner-group", "", runnerGroupHelp)
 	f.StringVar(&o.name, "name", "", "runner pool name (default: derived from repo or org)")
 	f.StringVar(&o.labels, "labels", "", "extra labels, comma-separated")
 	f.IntVar(&o.count, "count", 1, "runners to keep waiting for jobs")
@@ -167,6 +169,9 @@ func (a *app) guidedInit(parent context.Context, o guidedOpts) error {
 	}
 	if o.org != "" && !loginRE.MatchString(o.org) {
 		return usageError{fmt.Errorf("organization %q isn't a valid GitHub account name", o.org)}
+	}
+	if err := checkRunnerGroup(o.org, o.group); err != nil {
+		return err
 	}
 	if o.appOwner != "" && o.appOwner != "user" && o.appOwner != "org" {
 		return usageError{fmt.Errorf("--app-owner %q: use user or org", o.appOwner)}
@@ -328,7 +333,7 @@ func (a *app) guidedInit(parent context.Context, o guidedOpts) error {
 
 	fmt.Fprintln(a.out, "\nStep 3 of 3: write the config")
 	if err := a.writeStarter(initOpts{
-		repo: o.repo, org: o.org, name: o.name, labels: o.labels, count: o.count,
+		repo: o.repo, org: o.org, runnerGroup: o.group, name: o.name, labels: o.labels, count: o.count,
 		appID: creds.ID, installationID: inst.ID, keyFile: keyFile, keySecret: ref, force: o.force, apiURL: nonDefault(h.apiURL),
 	}); err != nil {
 		return fmt.Errorf("writing the config: %w\nThe App is installed and its key kept. Once that is fixed, finish with:\n%s",
@@ -370,6 +375,9 @@ func (a *app) finishCommand(o guidedOpts, appID int64, installationID, ref, keyF
 		args = append(args, "--repo", o.repo)
 	} else {
 		args = append(args, "--org", o.org)
+	}
+	if o.group != "" {
+		args = append(args, "--runner-group", shellQuote(o.group))
 	}
 	if o.name != "" {
 		args = append(args, "--name", shellQuote(o.name))

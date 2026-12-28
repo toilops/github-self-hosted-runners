@@ -22,6 +22,7 @@ nav = [
     "guides/credentials.md",
     "guides/configuration.md",
     "guides/image.md",
+    "guides/docker.md",
     "guides/service.md",
     "guides/troubleshooting.md",
     "security.md",

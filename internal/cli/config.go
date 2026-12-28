@@ -17,6 +17,7 @@ import (
 
 type initOpts struct {
 	repo, org      string
+	runnerGroup    string
 	name           string
 	labels         string
 	count          int
@@ -76,7 +77,7 @@ runners:
   - name: {{ q .Name }}
 {{- if .Org }}
     organization: {{ q .Org }}
-    runner_group: Default
+    runner_group: {{ q .RunnerGroup }}
 {{- else }}
     repository: {{ q .Repo }}
 {{- end }}
@@ -106,6 +107,7 @@ func (a *app) configCmd() *cobra.Command {
 	f := initCmd.Flags()
 	f.StringVar(&o.repo, "repo", "", "repository to serve (owner/name)")
 	f.StringVar(&o.org, "org", "", "organization to serve")
+	f.StringVar(&o.runnerGroup, "runner-group", "", runnerGroupHelp)
 	f.StringVar(&o.name, "name", "", "runner pool name (default: derived from repo or org)")
 	f.StringVar(&o.labels, "labels", "", "extra labels, comma-separated")
 	f.IntVar(&o.count, "count", 1, "runners to keep waiting for jobs")
@@ -162,12 +164,33 @@ func (a *app) configCmd() *cobra.Command {
 	}
 
 	show := &cobra.Command{
+		Use:   "show",
+		Short: "Print the config with every default filled in",
+		Long: `Prints the config ghsr would use: your file with every default filled in
+and paths made absolute. It is valid as a config file itself. Credentials aren't printed, only where
+they are kept (a file, an environment variable or a secret store).`,
+		Args: cobra.NoArgs,
+		RunE: func(*cobra.Command, []string) error {
+			c, err := a.loadConfig()
+			if err != nil {
+				return err
+			}
+			data, err := c.Effective()
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(a.out, "# %s, with defaults filled in\n%s", a.configPath, data)
+			return nil
+		},
+	}
+
+	path := &cobra.Command{
 		Use:   "path",
 		Short: "Print the config file path",
 		Args:  cobra.NoArgs,
 		Run:   func(*cobra.Command, []string) { fmt.Fprintln(a.out, a.configPath) },
 	}
-	cmd.AddCommand(initCmd, check, show)
+	cmd.AddCommand(initCmd, check, show, path)
 	return cmd
 }
 
@@ -179,10 +202,25 @@ func (a *app) configInit(o initOpts) error {
 	return nil
 }
 
+const runnerGroupHelp = "organization runner group to join, with --org (default \"Default\")"
+
+func checkRunnerGroup(org, group string) error {
+	if group != "" && org == "" {
+		return usageError{errors.New("--runner-group needs --org: only organizations have runner groups")}
+	}
+	return nil
+}
+
 // writeStarter validates o and writes the starter config.
 func (a *app) writeStarter(o initOpts) error {
 	if (o.repo == "") == (o.org == "") {
 		return usageError{errors.New("pass --repo owner/name or --org name")}
+	}
+	if err := checkRunnerGroup(o.org, o.runnerGroup); err != nil {
+		return err
+	}
+	if o.runnerGroup == "" {
+		o.runnerGroup = "Default"
 	}
 	creds := 0
 	for _, set := range []bool{o.appID != 0, o.tokenFile != "", o.tokenEnv != ""} {
@@ -223,7 +261,7 @@ func (a *app) writeStarter(o initOpts) error {
 	}
 	var buf strings.Builder
 	if err := starter.Execute(&buf, map[string]any{
-		"Repo": o.repo, "Org": o.org, "Name": o.name, "Labels": strings.Join(labels, ", "), "Count": o.count,
+		"Repo": o.repo, "Org": o.org, "RunnerGroup": o.runnerGroup, "Name": o.name, "Labels": strings.Join(labels, ", "), "Count": o.count,
 		"AppID": o.appID, "InstallationID": o.installationID, "KeyFile": o.keyFile, "KeySecret": o.keySecret,
 		"TokenFile": o.tokenFile, "TokenEnv": o.tokenEnv, "APIURL": o.apiURL,
 	}); err != nil {

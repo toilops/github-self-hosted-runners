@@ -214,7 +214,7 @@ func TestGuidedInitOrgWithKeychain(t *testing.T) {
 	if _, err := a.storeKeySecret(context.Background(), "keychain", "", 1, []byte("old")); err != nil {
 		t.Fatal(err)
 	}
-	if err := runApp(a, "init", "-c", cfg, "--org", "octo", "--key-store", "keychain", "--no-browser"); err != nil {
+	if err := runApp(a, "init", "-c", cfg, "--org", "octo", "--runner-group", "Default", "--key-store", "keychain", "--no-browser"); err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}
 	m := <-manifest

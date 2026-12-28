@@ -39,12 +39,38 @@ jobs:
       - if: runner.os == 'Linux'
         run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
       - run: go build ./cmd/ghsr
+      - if: runner.os == 'Linux'
+        run: shellcheck install.sh
+      # The real thing, against a published release, checking its signature
+      # on Linux. Failure cases: internal/cli/install_script_test.go.
+      - name: Install cosign
+        if: runner.os == 'Linux'
+        env:
+          COSIGN_VERSION: "3.1.6"
+          COSIGN_SHA256: "318a99ade4156a0c4113aa983b46c0a0830fa7896a096c63121ee47b610a94c6"
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -fsSLo "$RUNNER_TEMP/bin/cosign" "https://github.com/sigstore/cosign/releases/download/v${COSIGN_VERSION}/cosign-linux-amd64"
+          echo "${COSIGN_SHA256}  $RUNNER_TEMP/bin/cosign" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/bin/cosign"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: install.sh
+        shell: bash
+        env:
+          GHSR_INSTALL_DIR: ${{ runner.temp }}/ghsr-bin
+          GHSR_VERSION: "0.1.1"
+        run: |
+          ./install.sh 2>&1 | tee install.log
+          if [ "$RUNNER_OS" = Linux ]; then grep -F 'signature verified' install.log; fi
+          "$GHSR_INSTALL_DIR/ghsr" version | grep -F 'ghsr 0.1.1 '
 
   # Real Docker, real job containers, real per-job firewall: builds the
   # embedded Dockerfile on a stand-in base image whose run.sh reports what a
   # job can see (uid, capabilities, sudo, leftovers from the last job, whether
   # the LAN, host, cloud metadata and IPv6 are reachable, DNS, iptables), and
-  # checks graceful stop. Runs as the normal user: ghsr needs no root.
+  # checks graceful stop. TestE2EDocker does the same for `docker: dind`
+  # pools, from inside containers the job starts. Runs as the normal user:
+  # ghsr needs no root.
   e2e:
     runs-on: ubuntu-latest
     steps:
@@ -54,6 +80,10 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+      # Ubuntu's default, which GitHub's images may relax: only programs with
+      # an AppArmor profile may create user namespaces. docker: dind has to
+      # work on a stock Ubuntu host.
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=1
       - run: go test -tags e2e -v -run TestE2E -timeout 15m ./internal/supervisor/
 
   # Builds the real image from ghcr.io/actions/actions-runner, as `ghsr up`
@@ -73,16 +103,27 @@ jobs:
           GHSR_CONFIG: ${{ runner.temp }}/ghsr.yaml
         run: |
           ./ghsr config init --repo octo/example --token-env UNUSED
+          sed -i 's/^    labels:.*/&\n    docker: dind/' "$GHSR_CONFIG"
+          grep -q 'docker: dind' "$GHSR_CONFIG"
           ./ghsr image build
           ./ghsr status
           docker run --rm --entrypoint sh localhost/ghsr-runner:current -c 'id; ! command -v sudo; test "$(stat -c %a /home/runner)" = 750; ./config.sh --version'
           # The firewall helper runs iptables-restore from this image.
           docker run --rm --user 0 --cap-drop ALL --cap-add NET_ADMIN --cap-add NET_RAW --entrypoint iptables localhost/ghsr-runner:current -S
           docker run --rm --user 0 --cap-drop ALL --cap-add NET_ADMIN --cap-add NET_RAW --entrypoint ip6tables localhost/ghsr-runner:current -S
+          # Nothing in the Docker sidecar can gain privileges but the two
+          # programs that write uid maps. See "What docker: dind gives up".
+          docker run --rm --user 0 --entrypoint sh localhost/ghsr-runner:current-dind -c 'getcap -r / 2>/dev/null | sort' | tee caps.txt
+          diff caps.txt - <<'CAPS'
+          /usr/bin/newgidmap cap_setgid=ep
+          /usr/bin/newuidmap cap_setuid=ep
+          CAPS
+          test -z "$(docker run --rm --user 0 --entrypoint find localhost/ghsr-runner:current-dind / -xdev -type f -perm /6000)"
           # doctor loads the firewall into a test namespace the way ghsr up
           # does, then cleans up. (The credential check fails here: no token.)
           ./ghsr doctor | tee doctor.txt || true
           grep -q '✓ firewall' doctor.txt
+          grep -q '✓ docker jobs' doctor.txt
           ! docker network ls --format '{{.Name}}' | grep -q ghsr-Doctor
           ! docker ps -a --format '{{.Names}}' | grep -q ghsr-Doctor
 

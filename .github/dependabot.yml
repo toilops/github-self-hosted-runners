@@ -28,6 +28,14 @@ updates:
     commit-message:
       prefix: "image"
 
+  # Docker's binaries in the sidecar for `docker: dind` pools.
+  - package-ecosystem: docker
+    directory: /internal/image/assets/dind
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: "image"
+
   # The documentation site's build tool (docs/requirements.txt, with hashes).
   - package-ecosystem: pip
     directory: /docs

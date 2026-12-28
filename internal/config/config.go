@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -149,6 +150,22 @@ type Runner struct {
 	// AllowPublic lets a runner serve a public repository. Anyone who can
 	// open a pull request could then run code on this machine.
 	AllowPublic bool `yaml:"allow_public"`
+	// Docker is off (default) or dind: give each job its own rootless
+	// Docker daemon. For trusted repositories only; see docs/security.md.
+	Docker string `yaml:"docker"`
+}
+
+// DockerDind reports whether jobs get a Docker daemon of their own.
+func (r Runner) DockerDind() bool { return r.Docker == "dind" }
+
+// UsesDind reports whether any runner pool has docker: dind.
+func (c *Config) UsesDind() bool {
+	for _, r := range c.Runners {
+		if r.DockerDind() {
+			return true
+		}
+	}
+	return false
 }
 
 // Resources are per-container limits.
@@ -321,6 +338,9 @@ func (c *Config) Validate() error {
 
 	if !strings.HasPrefix(c.APIURL, "https://") {
 		bad("api_url must be an https:// URL")
+	} else if u, err := url.Parse(c.APIURL); err != nil || u.User != nil {
+		// Without the URL, or a parse error, which would show the password.
+		bad("api_url must be a plain URL without a user name or password")
 	}
 
 	switch a := c.Auth; {
@@ -452,6 +472,18 @@ func (c *Config) Validate() error {
 		if r.Resources.Disk != "" && !sizeRE.MatchString(r.Resources.Disk) {
 			bad("%s: resources.disk must look like 20g", where)
 		}
+		switch r.Docker {
+		case "", "off":
+		case "dind":
+			if r.AllowPublic {
+				bad("%s: docker: dind can't be combined with allow_public: it weakens the sandbox, so it is only for repositories you trust", where)
+			}
+			if r.Resources.Disk != "" {
+				bad("%s: resources.disk can't be enforced with docker: dind (images and the workspace are in volumes); remove one of them", where)
+			}
+		default:
+			bad("%s: docker must be off or dind", where)
+		}
 	}
 	return errors.Join(errs...)
 }
@@ -467,4 +499,62 @@ func (c *Config) Path(p string) string {
 		}
 	}
 	return filepath.Join(c.Dir, p)
+}
+
+// Effective renders the config as YAML with its defaults filled in and
+// unset settings left out, and paths made absolute, so the result means the
+// same wherever it is saved.
+// Credentials are never in the config itself, only where to find them.
+func (c *Config) Effective() ([]byte, error) {
+	e := *c
+	firewall := c.Network.FirewallEnabled()
+	e.Network.Firewall = &firewall
+	if c.Dir != "" {
+		if c.Auth.GitHubApp != nil {
+			app := *c.Auth.GitHubApp
+			app.PrivateKeyFile = c.Path(app.PrivateKeyFile)
+			e.Auth.GitHubApp = &app
+		}
+		if c.Auth.Token != nil {
+			tok := *c.Auth.Token
+			tok.File = c.Path(tok.File)
+			e.Auth.Token = &tok
+		}
+		e.Image.Extra = c.Path(c.Image.Extra)
+	}
+	var doc yaml.Node
+	if err := doc.Encode(e); err != nil {
+		return nil, err
+	}
+	dropUnset(&doc)
+	var buf bytes.Buffer
+	enc := yaml.NewEncoder(&buf)
+	enc.SetIndent(2)
+	if err := enc.Encode(&doc); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), enc.Close()
+}
+
+// dropUnset removes mapping entries that hold null, "", 0 or an empty
+// collection. No setting uses those to mean anything but "not set".
+func dropUnset(n *yaml.Node) {
+	for _, c := range n.Content {
+		dropUnset(c)
+	}
+	if n.Kind != yaml.MappingNode {
+		return
+	}
+	kept := n.Content[:0]
+	for i := 0; i+1 < len(n.Content); i += 2 {
+		v := n.Content[i+1]
+		unset := len(v.Content) == 0
+		if v.Kind == yaml.ScalarNode {
+			unset = v.Tag == "!!null" || v.Value == "" || v.Tag == "!!int" && v.Value == "0"
+		}
+		if !unset {
+			kept = append(kept, n.Content[i], v)
+		}
+	}
+	n.Content = kept
 }
