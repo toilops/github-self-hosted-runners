@@ -4,7 +4,6 @@
 package supervisor
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -205,7 +204,7 @@ func (s *Supervisor) cleanLeftovers(ctx context.Context) error {
 	for _, c := range cs {
 		switch {
 		case c.Labels[docker.LabelOwner] == s.Owner:
-			s.Log.Info("removing a container left by an earlier run", "container", c.Name)
+			s.Log.Info("removing a container left by an earlier run", "runner", c.Labels[docker.LabelRunner], "container", c.Name)
 			s.Docker.RemoveForce(ctx, c.Name)
 		case ours[c.Labels[docker.LabelRunner]]:
 			return fmt.Errorf("container %s for runner %q belongs to another ghsr instance on this Docker; stop that one first (or rename this runner)", c.Name, c.Labels[docker.LabelRunner])
@@ -400,7 +399,7 @@ func (s *Supervisor) backoff(failures int, err error) time.Duration {
 func (s *Supervisor) removeOrphans(ctx context.Context, p *pool) {
 	rs, err := p.gh.ListRunners(ctx, p.runner.Scope())
 	if err != nil {
-		s.Log.Debug("listing runners for cleanup", "err", err)
+		s.Log.Debug("listing runners for cleanup", "runner", p.runner.Name, "err", err)
 		return
 	}
 	re := regexp.MustCompile(`^` + regexp.QuoteMeta(p.runner.Name) + `-[0-9a-f]{8}$`)
@@ -497,6 +496,7 @@ func (s *Supervisor) once(ctx, accept context.Context, p *pool, container string
 
 	labels := s.labels(p, "job")
 	labels[docker.LabelRunnerID] = strconv.FormatInt(reg.ID, 10)
+	labels[docker.LabelRunnerName] = reg.Name
 	res := p.runner.Resources
 	spec := docker.RunSpec{
 		Name:        container,
@@ -511,7 +511,12 @@ func (s *Supervisor) once(ctx, accept context.Context, p *pool, container string
 		Disk:        res.Disk,
 		MaxDuration: res.MaxJob(),
 	}
-	out := &prefixWriter{w: s.JobOutput, prefix: container + " | "}
+	var job JobLog
+	out := &prefixWriter{w: s.JobOutput, prefix: container + " | ", line: func(l string) {
+		if job.Observe(l) {
+			log.Info("job started", "name", reg.Name, "id", reg.ID, "job", job.Job)
+		}
+	}}
 	// jobCtx also ends when a drain has removed this runner while idle.
 	jobCtx, stopJob := context.WithCancel(ctx)
 	defer stopJob()
@@ -527,6 +532,9 @@ func (s *Supervisor) once(ctx, accept context.Context, p *pool, container string
 	out.Flush()
 	stopJob()
 	wasIdle := <-released
+	if job.Job != "" {
+		log = log.With("job", job.Job)
+	}
 
 	// A clean exit means the job ran and GitHub removed the ephemeral
 	// registration. Anything else (a crash, a stop, a timeout) may leave it.
@@ -539,7 +547,7 @@ func (s *Supervisor) once(ctx, accept context.Context, p *pool, container string
 	}
 	switch {
 	case runErr != nil:
-		return fmt.Errorf("container: %w", runErr)
+		err = fmt.Errorf("container: %w", runErr)
 	case wasIdle:
 		log.Info("removed idle runner", "id", reg.ID)
 		return nil
@@ -547,11 +555,23 @@ func (s *Supervisor) once(ctx, accept context.Context, p *pool, container string
 		log.Info("stopped", "id", reg.ID)
 		return nil
 	case result.TimedOut:
-		return fmt.Errorf("job exceeded resources.max_job_duration (%s) and was stopped", res.MaxJobDuration)
+		err = fmt.Errorf("job exceeded resources.max_job_duration (%s) and was stopped", res.MaxJobDuration)
 	case result.ExitCode != 0:
-		return fmt.Errorf("container exited with status %d", result.ExitCode)
+		err = fmt.Errorf("container exited with status %d", result.ExitCode)
 	}
-	log.Info("job finished", "id", reg.ID)
+	if err != nil {
+		if job.Job != "" {
+			err = fmt.Errorf("job %q on %s: %w", job.Job, reg.Name, err)
+		}
+		return err
+	}
+	// The container exits cleanly whether the job passed or failed; only the
+	// runner's own output says which.
+	attrs := []any{"name", reg.Name, "id", reg.ID}
+	if job.Result != "" {
+		attrs = append(attrs, "result", job.Result, "took", job.Finished.Sub(job.Started))
+	}
+	log.Info("job finished", attrs...)
 	return nil
 }
 
@@ -699,38 +719,4 @@ func randomSuffix() string {
 	b := make([]byte, 4)
 	_, _ = rand.Read(b)
 	return hex.EncodeToString(b)
-}
-
-// prefixWriter prefixes each line written to it.
-type prefixWriter struct {
-	mu     sync.Mutex
-	w      io.Writer
-	prefix string
-	buf    []byte
-}
-
-func (p *prefixWriter) Write(b []byte) (int, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.buf = append(p.buf, b...)
-	for {
-		i := bytes.IndexByte(p.buf, '\n')
-		if i < 0 {
-			break
-		}
-		if _, err := fmt.Fprintf(p.w, "%s%s\n", p.prefix, p.buf[:i]); err != nil {
-			return 0, err
-		}
-		p.buf = p.buf[i+1:]
-	}
-	return len(b), nil
-}
-
-func (p *prefixWriter) Flush() {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if len(p.buf) > 0 {
-		fmt.Fprintf(p.w, "%s%s\n", p.prefix, p.buf)
-		p.buf = nil
-	}
 }

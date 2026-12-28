@@ -18,7 +18,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
-	"text/tabwriter"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -461,91 +460,6 @@ running.`,
 			}
 			return nil
 		},
-	}
-}
-
-func (a *app) statusCmd() *cobra.Command {
-	return &cobra.Command{
-		Use:   "status",
-		Short: "Show the runner image and the job containers on this machine",
-		Long: `Shows the runner image, the firewall setting and the job containers on this
-machine. For a runner pool with no containers it asks GitHub whether the pool
-can be served, and says why not if ghsr would pause it.`,
-		Args: cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			ctx := cmd.Context()
-			c, err := a.loadConfig()
-			if err != nil {
-				return err
-			}
-			m := a.images(c)
-			info, err := m.CurrentInfo(ctx)
-			if err != nil {
-				return err
-			}
-			if info == nil {
-				fmt.Fprintf(a.out, "image:    %s (not built yet; ghsr ships runner %s)\n", m.Current(), image.EmbeddedVersion())
-			} else {
-				fmt.Fprintf(a.out, "image:    %s  runner %s  base %s\n", m.Current(), info[image.LabelRunnerVersion], info[image.LabelBaseDigest])
-			}
-			fw := "on (inside each job's network namespace)"
-			if !c.Network.FirewallEnabled() {
-				fw = "OFF: jobs can reach your LAN, this host and cloud metadata"
-			}
-			fmt.Fprintf(a.out, "firewall: %s\n", fw)
-			cs, err := a.docker.ListManaged(ctx)
-			if err != nil {
-				return err
-			}
-			own := owner(a.configPath)
-			tw := tabwriter.NewWriter(a.out, 0, 4, 2, ' ', 0)
-			n := 0
-			serving := map[string]bool{}
-			for _, ct := range cs {
-				if ct.Labels[docker.LabelOwner] != own || ct.Labels[docker.LabelRole] != "job" {
-					continue
-				}
-				if n == 0 {
-					fmt.Fprintln(tw, "CONTAINER\tRUNNER\tSCOPE\tRUNNER ID\tSTATUS")
-				}
-				n++
-				serving[ct.Labels[docker.LabelRunner]] = true
-				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", ct.Name, ct.Labels[docker.LabelRunner], ct.Labels[docker.LabelScope], ct.Labels[docker.LabelRunnerID], ct.Status)
-			}
-			if n == 0 {
-				fmt.Fprintln(a.out, "no runner containers running")
-			} else if err := tw.Flush(); err != nil {
-				return err
-			}
-			a.statusIdlePools(ctx, c, serving)
-			return nil
-		},
-	}
-}
-
-// statusIdlePools explains each pool that has no containers: blocked, with
-// the reason, or not running for some other cause.
-func (a *app) statusIdlePools(ctx context.Context, c *config.Config, serving map[string]bool) {
-	var idle []config.Runner
-	for _, r := range c.Runners {
-		if !serving[r.Name] {
-			idle = append(idle, r)
-		}
-	}
-	if len(idle) == 0 {
-		return
-	}
-	ctx, cancel := context.WithTimeout(ctx, checkTimeout)
-	defer cancel()
-	clientFor, err := a.clients(c)
-	for _, r := range idle {
-		if err != nil {
-			fmt.Fprintf(a.out, "runner %q: no containers; couldn't check why: %v\n", r.Name, err)
-		} else if verr := verifyRunner(ctx, clientFor(r), r); verr != nil {
-			fmt.Fprintf(a.out, "not serving: %v\n", verr)
-		} else {
-			fmt.Fprintf(a.out, "runner %q: no containers, but nothing on GitHub blocks it; is ghsr up running? (see ghsr logs)\n", r.Name)
-		}
 	}
 }
 
