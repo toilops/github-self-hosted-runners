@@ -235,17 +235,11 @@ func (a *app) writeStarter(o initOpts) error {
 		return usageError{errors.New("--app-id needs --installation-id and one of --key or --key-secret")}
 	}
 	if o.name == "" {
-		o.name = o.org
-		if o.repo != "" {
-			o.name = o.repo[strings.Index(o.repo, "/")+1:]
-		}
-		o.name = strings.ToLower(o.name)
+		o.name = defaultPoolName(o.repo, o.org)
 	}
 	var labels []string
-	for _, l := range strings.Split(o.labels, ",") {
-		if l = strings.TrimSpace(l); l != "" {
-			labels = append(labels, yamlQuote(l))
-		}
+	for _, l := range splitLabels(o.labels) {
+		labels = append(labels, yamlQuote(l))
 	}
 	if len(labels) == 0 {
 		labels = []string{yamlQuote(o.name)}
@@ -277,7 +271,7 @@ func (a *app) writeStarter(o initOpts) error {
 		return usageError{err}
 	}
 	if _, err := os.Stat(a.configPath); err == nil && !o.force {
-		return fmt.Errorf("%s already exists (use --force to overwrite)", a.configPath)
+		return fmt.Errorf("%s already exists; to add a runner pool to it use ghsr runner add, or pass --force to overwrite it", a.configPath)
 	}
 	if err := os.MkdirAll(filepath.Dir(a.configPath), 0o700); err != nil {
 		return err
@@ -297,10 +291,16 @@ func verifyRunner(ctx context.Context, gh *github.Client, r config.Runner) error
 			return fmt.Errorf("runner %q: %w", r.Name, err)
 		}
 		if g.AllowsPublicRepositories && !r.AllowPublic {
-			return fmt.Errorf("runner %q: runner group %q allows public repositories; ghsr up will refuse it unless you turn that off or set allow_public: true", r.Name, g.Name)
+			return fmt.Errorf("runner %q: runner group %q allows public repositories; ghsr won't serve it unless you turn that off or set allow_public: true", r.Name, g.Name)
 		}
-	} else if private, err := gh.RepoIsPrivate(ctx, r.Repository); err == nil && !private && !r.AllowPublic {
-		return fmt.Errorf("runner %q: %s is public; ghsr up will refuse it unless allow_public: true", r.Name, r.Repository)
+	} else if !r.AllowPublic {
+		private, err := gh.RepoIsPrivate(ctx, r.Repository)
+		if err != nil {
+			return fmt.Errorf("runner %q: checking %s: %w", r.Name, r.Repository, err)
+		}
+		if !private {
+			return fmt.Errorf("runner %q: %s is public; ghsr won't serve it until it is private, unless allow_public: true", r.Name, r.Repository)
+		}
 	}
 	return nil
 }

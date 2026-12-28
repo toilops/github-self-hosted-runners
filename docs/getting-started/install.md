@@ -95,8 +95,9 @@ the first time.
 If ghsr runs as a service, the old version keeps running until the service
 restarts, so run `ghsr service install` again afterwards. It restarts the
 service if the running process is an older ghsr or the unit changed, and
-refuses while jobs are running unless you pass `--force`. Until then,
-`ghsr service status` and `ghsr doctor` say the running version is behind
+refuses while jobs are running unless you pass `--drain` (let them finish
+first) or `--force` (cancel them). Until then, `ghsr service status` and
+`ghsr doctor` say the running version is behind
 ([Running in the background](../guides/service.md)).
 
 ## Shell completion

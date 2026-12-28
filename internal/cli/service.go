@@ -17,6 +17,7 @@ import (
 
 	"github.com/spf13/cobra"
 	"github.com/toilops/github-self-hosted-runners/internal/config"
+	"github.com/toilops/github-self-hosted-runners/internal/docker"
 	"github.com/toilops/github-self-hosted-runners/internal/secret"
 	"github.com/toilops/github-self-hosted-runners/internal/service"
 )
@@ -35,6 +36,11 @@ type host struct {
 	// binaryCheck is checkNotReplaceable, except in tests.
 	binaryCheck func(path string, trusted []uint32) error
 	sleep       func(time.Duration)
+	kill        func(pid int, sig syscall.Signal) error
+	// drainPoll is how often a drain is checked on.
+	drainPoll time.Duration
+	// drainReport is how often a waiting command says what it waits for.
+	drainReport time.Duration
 }
 
 func (a *app) hostInfo() (*host, error) {
@@ -48,7 +54,7 @@ func (a *app) hostInfo() (*host, error) {
 	return &host{
 		goos: runtime.GOOS, euid: os.Geteuid(), uid: os.Getuid(), user: cur,
 		lookup: user.Lookup, getenv: os.Getenv, executable: executable,
-		cmd: service.Exec{}, binaryCheck: checkNotReplaceable,
+		cmd: service.Exec{}, binaryCheck: checkNotReplaceable, kill: syscall.Kill, drainPoll: time.Second, drainReport: time.Minute,
 	}, nil
 }
 
@@ -156,6 +162,19 @@ func (a *app) serviceManager(cmd *cobra.Command, o serviceOpts, install bool) (*
 	}
 	m.Spec = spec
 	return m, nil
+}
+
+// useServiceConfig switches to the installed service's config, unless the
+// caller chose one with -c or $GHSR_CONFIG. It returns the service's
+// manager (nil if this machine can't have one) and whether it switched.
+func (a *app) useServiceConfig(cmd *cobra.Command) (*service.Manager, bool) {
+	m, _ := a.serviceManager(cmd, serviceOpts{name: service.DefaultName}, false)
+	explicit := cmd.Flags().Changed("config") || os.Getenv("GHSR_CONFIG") != ""
+	if m == nil || explicit || !m.Installed() || m.Spec.Config == "" {
+		return m, false
+	}
+	a.configPath = m.Spec.Config
+	return m, true
 }
 
 // systemdCredentials are the systemd-creds secrets a config uses.
@@ -380,29 +399,55 @@ func poolRunnerName(pool string) *regexp.Regexp {
 }
 
 // busyJobs counts jobs the service's runners are running now, asking
-// GitHub. It is best effort: an error means "don't know".
+// GitHub, and Docker about pools the config no longer has. It is best
+// effort: an error means there may be more than it counted.
 func (a *app) busyJobs(ctx context.Context, h *host, spec service.Spec) (int, error) {
 	c, err := a.serviceConfig(h, spec)
 	if err != nil {
 		return 0, err
 	}
-	clientFor, err := a.clients(c)
-	if err != nil {
-		return 0, err
-	}
 	ctx, cancel := context.WithTimeout(ctx, checkTimeout)
 	defer cancel()
-	busy := 0
+	busy, dockerErr := a.busyDropped(ctx, c, owner(spec.Config))
+	clientFor, err := a.clients(c)
+	if err != nil {
+		return busy, err
+	}
 	for _, r := range c.Runners {
 		list, err := clientFor(r).ListRunners(ctx, r.Scope())
 		if err != nil {
-			return 0, err
+			return busy, err
 		}
 		re := poolRunnerName(r.Name)
 		for _, x := range list {
 			if x.Busy && re.MatchString(x.Name) {
 				busy++
 			}
+		}
+	}
+	return busy, dockerErr
+}
+
+// busyDropped counts jobs in pools that were removed from the config (or
+// renamed, or pointed elsewhere) since the running ghsr read it: it still
+// serves them, and a restart cancels their jobs. The config may no longer
+// have what it takes to ask GitHub about them, so this looks at the
+// containers. One that can't be looked into counts as busy.
+func (a *app) busyDropped(ctx context.Context, c *config.Config, own string) (int, error) {
+	cs, err := a.docker.ListManaged(ctx)
+	if err != nil {
+		return 0, err
+	}
+	busy := 0
+	for _, ct := range cs {
+		if ct.Labels[docker.LabelOwner] != own || ct.Labels[docker.LabelRole] != "job" || ct.Status != "running" ||
+			slices.ContainsFunc(c.Runners, func(r config.Runner) bool {
+				return r.Name == ct.Labels[docker.LabelRunner] && r.Scope() == ct.Labels[docker.LabelScope]
+			}) {
+			continue
+		}
+		if job, err := a.docker.RunningJob(ctx, ct.Name); job || err != nil {
+			busy++
 		}
 	}
 	return busy, nil
@@ -415,12 +460,12 @@ func (a *app) guardRestart(ctx context.Context, h *host, spec service.Spec, forc
 		return nil
 	}
 	n, err := a.busyJobs(ctx, h, spec)
-	if err != nil {
+	if err != nil && n == 0 {
 		fmt.Fprintf(a.errOut, "warning: couldn't check for running jobs (%v); any running now will be cancelled\n", err)
 		return nil
 	}
 	if n > 0 {
-		return fmt.Errorf("%d job(s) are running and a restart would cancel them; wait for them to finish, or pass --force", n)
+		return fmt.Errorf("%d job(s) are running and a restart would cancel them; pass --drain to let them finish first, or --force to cancel them", n)
 	}
 	return nil
 }
@@ -451,8 +496,9 @@ terminal, restarts if it stops, and starts again after a reboot.
 Run install again after upgrading or moving ghsr or the config: it rewrites
 the unit, and restarts the service if the unit changed or the running
 process is an older ghsr. A restart cancels running jobs, so install and
-restart refuse while jobs are running unless you pass --force. ghsr logs
-shows its output.
+restart refuse while jobs are running unless you pass --force. Pass --drain
+to install, restart or stop to let them finish first. ghsr logs shows its
+output.
 
 A system unit needs a ghsr that only root (or the account the unit runs as)
 can change, such as one in /usr/local/bin.`,
@@ -460,6 +506,7 @@ can change, such as one in /usr/local/bin.`,
 
 	var inst serviceOpts
 	var noStart, printOnly, restartFlag, force bool
+	var installDrain drainOpts
 	install := &cobra.Command{
 		Use:   "install",
 		Short: "Install and start the service for this config",
@@ -476,6 +523,9 @@ can change, such as one in /usr/local/bin.`,
 			}
 			m, err := a.serviceManager(cmd, inst, true)
 			if err != nil {
+				return err
+			}
+			if err := installDrain.validate(); err != nil {
 				return err
 			}
 			if err := a.checkServiceConfig(h, m.Spec); err != nil {
@@ -505,9 +555,16 @@ can change, such as one in /usr/local/bin.`,
 				}
 			}
 			if restart, err := m.WouldRestart(ctx, opts); err == nil && restart {
-				if err := a.guardRestart(ctx, h, m.Spec, force); err != nil {
+				if installDrain.drain {
+					err = a.drainService(ctx, h, m, installDrain, "restart")
+				} else {
+					err = a.guardRestart(ctx, h, m.Spec, force)
+				}
+				if err != nil {
 					return err
 				}
+			} else if installDrain.drain {
+				fmt.Fprintln(a.out, "note: --drain had nothing to do: this doesn't restart a running service")
 			}
 			switch {
 			case outdated != "" && noStart:
@@ -539,6 +596,8 @@ can change, such as one in /usr/local/bin.`,
 	install.Flags().BoolVar(&printOnly, "print", false, "print the unit file instead of installing it")
 	install.Flags().BoolVar(&restartFlag, "restart", false, "restart a running service even if the unit is unchanged")
 	install.Flags().BoolVar(&force, "force", false, "restart even if jobs are running (they are cancelled)")
+	installDrain.flags(install, "restart")
+	install.MarkFlagsMutuallyExclusive("drain", "force")
 
 	simple := func(use, short string, run func(*service.Manager, *host, *cobra.Command) error) *cobra.Command {
 		var o serviceOpts
@@ -563,6 +622,7 @@ can change, such as one in /usr/local/bin.`,
 	}
 
 	var restartForce bool
+	var stopDrain, restartDrain drainOpts
 	uninstall := simple("uninstall", "Stop the service and remove it", func(m *service.Manager, _ *host, cmd *cobra.Command) error {
 		if err := m.Uninstall(cmd.Context()); err != nil {
 			return err
@@ -573,10 +633,23 @@ can change, such as one in /usr/local/bin.`,
 	start := simple("start", "Start the service", func(m *service.Manager, _ *host, cmd *cobra.Command) error {
 		return m.Start(cmd.Context())
 	})
-	stop := simple("stop", "Stop the service (running jobs are cancelled and deregistered)", func(m *service.Manager, _ *host, cmd *cobra.Command) error {
+	stop := simple("stop", "Stop the service (running jobs are cancelled, unless you pass --drain)", func(m *service.Manager, h *host, cmd *cobra.Command) error {
+		if err := a.drainService(cmd.Context(), h, m, stopDrain, "stop"); err != nil {
+			return err
+		}
 		return m.Stop(cmd.Context())
 	})
+	stopDrain.flags(stop, "stop")
 	restart := simple("restart", "Restart the service, for example after upgrading ghsr", func(m *service.Manager, h *host, cmd *cobra.Command) error {
+		if restartDrain.drain {
+			if err := a.drainService(cmd.Context(), h, m, restartDrain, "restart"); err != nil {
+				return err
+			}
+			return m.Restart(cmd.Context())
+		}
+		if err := restartDrain.validate(); err != nil {
+			return err
+		}
 		if st, err := m.State(cmd.Context()); err == nil && st.Running {
 			if err := a.guardRestart(cmd.Context(), h, m.Spec, restartForce); err != nil {
 				return err
@@ -585,6 +658,8 @@ can change, such as one in /usr/local/bin.`,
 		return m.Restart(cmd.Context())
 	})
 	restart.Flags().BoolVar(&restartForce, "force", false, "restart even if jobs are running (they are cancelled)")
+	restartDrain.flags(restart, "restart")
+	restart.MarkFlagsMutuallyExclusive("drain", "force")
 	status := simple("status", "Show whether the service is installed and running", func(m *service.Manager, h *host, cmd *cobra.Command) error {
 		st, err := m.State(cmd.Context())
 		if err != nil {
@@ -637,14 +712,21 @@ func systemFlag(h *host, s service.Spec) string {
 
 func (a *app) logsCmd() *cobra.Command {
 	var o serviceOpts
-	var lines int
-	var follow bool
+	var opts service.LogOptions
+	var pool string
 	cmd := &cobra.Command{
 		Use:   "logs",
 		Short: "Show the background service's output (ghsr service install)",
 		Long: `Shows what ghsr up has logged while running as a service: from the systemd
 journal on Linux, or ~/Library/Logs/ghsr/ on macOS. Job output is included.
-When you run ghsr up in a terminal, its output goes there instead.`,
+When you run ghsr up in a terminal, its output goes there instead.
+
+--pool shows one runner pool: its jobs' output and what ghsr logged about
+it. Messages that aren't about any one pool, such as image updates, are left
+out.`,
+		Example: `  ghsr logs -f
+  ghsr logs -f --pool my-app
+  ghsr logs -n 500 --pool my-app`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			m, err := a.serviceManager(cmd, o, false)
@@ -654,11 +736,69 @@ When you run ghsr up in a terminal, its output goes there instead.`,
 			if !m.Installed() {
 				return errors.New("ghsr isn't running as a service, so there are no service logs; `ghsr up` prints to its terminal (install the service with: ghsr service install)")
 			}
-			return m.Logs(cmd.Context(), a.out, a.errOut, lines, follow)
+			if cmd.Flags().Changed("pool") {
+				if pool == "" {
+					return usageError{errors.New("--pool needs a runner pool's name from the config")}
+				}
+				a.notePoolUnknown(pool, m.Spec)
+				opts.Match = poolLines(pool)
+			}
+			return m.Logs(cmd.Context(), a.out, a.errOut, opts)
 		},
 	}
 	o.flags(cmd, false)
-	cmd.Flags().IntVarP(&lines, "lines", "n", 100, "number of recent lines to show")
-	cmd.Flags().BoolVarP(&follow, "follow", "f", false, "keep printing new lines until Ctrl-C")
+	cmd.Flags().IntVarP(&opts.Lines, "lines", "n", 100, "number of recent lines to show")
+	cmd.Flags().BoolVarP(&opts.Follow, "follow", "f", false, "keep printing new lines until Ctrl-C")
+	cmd.Flags().StringVar(&pool, "pool", "", "show only this runner pool (a runner's name in the config)")
 	return cmd
+}
+
+// notePoolUnknown warns about a pool the service's config doesn't have. It
+// is only a note: a pool that was removed or renamed still has old logs.
+func (a *app) notePoolUnknown(pool string, spec service.Spec) {
+	h, err := a.hostInfo()
+	if err != nil {
+		return
+	}
+	c, err := a.serviceConfig(h, spec)
+	if err != nil {
+		return // not readable by this user; the logs may still be
+	}
+	var names []string
+	for _, r := range c.Runners {
+		if r.Name == pool {
+			return
+		}
+		names = append(names, r.Name)
+	}
+	fmt.Fprintf(a.errOut, "note: no runner pool %q in %s (it has %s)\n", pool, spec.Config, strings.Join(names, ", "))
+}
+
+var (
+	// journalPrefixRE is what journalctl puts before a message: "Jan 02
+	// 15:04:05 host ghsr[123]: ". The macOS log file has no prefix.
+	journalPrefixRE = regexp.MustCompile(`^\S+ +\d+ [\d:]+ \S+ \S+\[\d+\]: `)
+	// outputPrefixRE is what ghsr up puts before a runner's output:
+	// "ghsr-<pool>-<slot> | ".
+	outputPrefixRE = regexp.MustCompile(`^ghsr-(\S+)-\d+ \| `)
+)
+
+// poolLines matches the lines of the service's log that belong to a pool:
+// its runners' output, and ghsr's own messages about it.
+func poolLines(pool string) func(string) bool {
+	// The pool is the first attribute after the message; later ones, such as
+	// a job's name, can contain anything.
+	own := regexp.MustCompile(`^time=\S+ level=\S+ msg=(?:"(?:[^"\\]|\\.)*"|\S+) runner=` + regexp.QuoteMeta(pool) + `(?: |$)`)
+	// When no pool can start, ghsr up exits with one of these per pool, and
+	// only the first starts with "ghsr: ".
+	fatal := fmt.Sprintf("runner %q: ", pool)
+	return func(line string) bool {
+		line = line[len(journalPrefixRE.FindString(line)):]
+		// Decide a runner's output by its prefix alone: a job can print
+		// anything after it, but ghsr up puts it on every line.
+		if m := outputPrefixRE.FindStringSubmatch(line); m != nil {
+			return m[1] == pool
+		}
+		return own.MatchString(line) || strings.HasPrefix(strings.TrimPrefix(line, "ghsr: "), fatal)
+	}
 }

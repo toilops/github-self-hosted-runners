@@ -95,10 +95,8 @@ func (a *app) doctor(ctx context.Context, cmd *cobra.Command, r *report) {
 
 	// With a service installed and no -c, check the config the service
 	// uses, not this user's default.
-	m, _ := a.serviceManager(cmd, serviceOpts{name: service.DefaultName}, false)
-	explicit := cmd.Flags().Changed("config") || os.Getenv("GHSR_CONFIG") != ""
-	if m != nil && m.Installed() && !explicit && m.Spec.Config != "" {
-		a.configPath = m.Spec.Config
+	m, used := a.useServiceConfig(cmd)
+	if used {
 		r.info("service", "checking the config the service uses")
 	}
 

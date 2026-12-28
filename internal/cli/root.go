@@ -15,8 +15,9 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
-	"text/tabwriter"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -60,11 +61,17 @@ type app struct {
 	guide *guideHooks
 	// releaseAPI replaces publicAPI for doctor's ghsr release check (tests).
 	releaseAPI string
+	// drain is set while ghsr up runs, the one command that can drain.
+	drain atomic.Pointer[drain]
 }
 
-// Execute runs ghsr and returns the process exit code.
-func Execute(ctx context.Context) int {
+// Execute runs ghsr and returns the process exit code. SIGINT and SIGTERM
+// on sigs cancel the command; ghsr up can also drain (see handleSignals).
+func Execute(ctx context.Context, sigs <-chan os.Signal) int {
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
 	a := &app{out: os.Stdout, errOut: os.Stderr, docker: docker.New()}
+	go a.handleSignals(sigs, stop)
 	cmd := a.root()
 	cmd.SetArgs(os.Args[1:])
 	err := cmd.ExecuteContext(ctx)
@@ -99,6 +106,7 @@ machine, running as an unprivileged user with no access to your LAN.
 Get started:
   ghsr init                 create a GitHub App in your browser and write the config
   ghsr config init          or write a config for a credential you already have
+  ghsr runner add           serve another repository or organization
   ghsr config check         check the config, GitHub access and Docker
   ghsr up                   build the image and start serving jobs
   ghsr service install      or run it in the background, at boot
@@ -114,7 +122,7 @@ Get started:
 	root.SetFlagErrorFunc(func(_ *cobra.Command, err error) error { return usageError{err} })
 	root.PersistentFlags().StringVarP(&a.configPath, "config", "c", config.DefaultPath(), "config file: $GHSR_CONFIG, else ~/.config/ghsr/config.yaml ($XDG_CONFIG_HOME is honoured), or /etc/ghsr/config.yaml as root")
 	root.PersistentFlags().BoolVarP(&a.verbose, "verbose", "v", false, "debug logging")
-	root.AddCommand(a.initCmd(), a.upCmd(), a.downCmd(), a.statusCmd(), a.imageCmd(), a.configCmd(), a.serviceCmd(), a.logsCmd(), a.secretCmd(), a.doctorCmd(), a.versionCmd())
+	root.AddCommand(a.initCmd(), a.upCmd(), a.downCmd(), a.statusCmd(), a.imageCmd(), a.configCmd(), a.runnerCmd(), a.serviceCmd(), a.logsCmd(), a.secretCmd(), a.doctorCmd(), a.versionCmd())
 	return root
 }
 
@@ -172,8 +180,11 @@ func (a *app) clients(c *config.Config) (func(config.Runner) *github.Client, err
 		if err != nil {
 			return nil, err
 		}
+		var mu sync.Mutex // pools ask for their client concurrently
 		cache := map[string]*github.Client{}
 		return func(r config.Runner) *github.Client {
+			mu.Lock()
+			defer mu.Unlock()
 			id := app.InstallationID
 			if r.InstallationID != 0 {
 				id = r.InstallationID
@@ -252,22 +263,35 @@ func owner(configPath string) string {
 	return hex.EncodeToString(sum[:])[:12]
 }
 
-// lockPath is the lock file for this installation: in /run/ghsr for root,
-// else in the user's state directory (a service running as that user uses
-// the same one, through its HOME).
+// rootStateDir is where ghsr up keeps its state when run as root. Tests
+// replace it.
+var rootStateDir = "/run/ghsr"
+
+// userStateDir is the default state directory of a user.
+func userStateDir(home string) string { return filepath.Join(home, ".local", "state", "ghsr") }
+
+// stateDir is where this process keeps its lock: /run/ghsr for root, else
+// the user's state directory (a service running as that user uses the same
+// one, through its HOME).
+func stateDir() (string, error) {
+	if os.Geteuid() == 0 {
+		return rootStateDir, nil
+	}
+	if dir := os.Getenv("XDG_STATE_HOME"); dir != "" {
+		return filepath.Join(dir, "ghsr"), nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return userStateDir(home), nil
+}
+
+// lockPath is the lock file for this installation.
 func lockPath(own string) (string, error) {
-	dir := os.Getenv("XDG_STATE_HOME")
-	switch {
-	case os.Geteuid() == 0:
-		dir = rootStateDir
-	case dir != "":
-		dir = filepath.Join(dir, "ghsr")
-	default:
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return "", err
-		}
-		dir = userStateDir(home)
+	dir, err := stateDir()
+	if err != nil {
+		return "", err
 	}
 	return filepath.Join(dir, own+".lock"), nil
 }
@@ -326,8 +350,12 @@ func (a *app) upCmd() *cobra.Command {
 		Use:   "up",
 		Short: "Build the image if needed and serve jobs until stopped",
 		Long: `Keeps each configured runner pool registered and waiting for jobs. Every
-job runs in a new container that is deleted afterwards. Ctrl-C (or SIGTERM)
-cancels running jobs gracefully and removes their registrations.`,
+job runs in a new container that is deleted afterwards.
+
+Ctrl-C takes no new jobs, lets running ones finish and then exits; press it
+again to cancel them. SIGTERM cancels running jobs straight away. Either way
+their registrations are removed. ghsr service restart --drain and stop
+--drain do the same for the background service.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
@@ -353,6 +381,11 @@ cancels running jobs gracefully and removes their registrations.`,
 			if !versionRecorded(own) {
 				log.Warn("couldn't record this ghsr's version in the state directory; ghsr service install will think it is outdated and restart it")
 			}
+			dr, err := a.startDrain(own, log)
+			if err != nil {
+				return err
+			}
+			defer dr.close()
 			info, err := a.docker.Info(ctx)
 			if err != nil {
 				return err
@@ -378,13 +411,18 @@ cancels running jobs gracefully and removes their registrations.`,
 				Owner:     own,
 				Log:       log,
 				JobOutput: a.out,
+				Drain:     dr.started,
 				Version:   a.targetVersion(ctx, c, m, log),
 			}
 			if c.Network.FirewallEnabled() {
 				s.Firewall = &firewall.Netns{Docker: a.docker, Policy: firewall.Policy{AllowDNS: c.Network.AllowDNS, Block: c.Network.Block}}
 			}
 			log.Info("starting", "ghsr", version(), "config", a.configPath, "runner", s.Version, "pools", len(c.Runners), "docker", info.OperatingSystem)
-			return s.Run(ctx)
+			if err := s.Run(ctx); err != nil {
+				return err
+			}
+			dr.finish(ctx)
+			return nil
 		},
 	}
 	cmd.Flags().StringVar(&logFile, "log-file", "", "write logs and job output to this file, rotated at 10 MB (keeps 3); the macOS service uses it")
@@ -397,7 +435,7 @@ func (a *app) downCmd() *cobra.Command {
 		Short: "Clean up after a crash: stop leftover containers and registrations",
 		Long: `Stops this config's ghsr containers (cancelling any job in progress),
 removes their registrations from GitHub, and deletes ghsr's networks.
-ghsr up does the container and registration part itself on Ctrl-C; use down
+ghsr up does the container and registration part itself when it stops; use down
 after a crash, or to remove the networks. It refuses while ghsr up is
 running.`,
 		Args: cobra.NoArgs,
@@ -452,58 +490,6 @@ running.`,
 				}
 			}
 			return nil
-		},
-	}
-}
-
-func (a *app) statusCmd() *cobra.Command {
-	return &cobra.Command{
-		Use:   "status",
-		Short: "Show the runner image and the job containers on this machine",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			ctx := cmd.Context()
-			c, err := a.loadConfig()
-			if err != nil {
-				return err
-			}
-			m := a.images(c)
-			info, err := m.CurrentInfo(ctx)
-			if err != nil {
-				return err
-			}
-			if info == nil {
-				fmt.Fprintf(a.out, "image:    %s (not built yet; ghsr ships runner %s)\n", m.Current(), image.EmbeddedVersion())
-			} else {
-				fmt.Fprintf(a.out, "image:    %s  runner %s  base %s\n", m.Current(), info[image.LabelRunnerVersion], info[image.LabelBaseDigest])
-			}
-			fw := "on (inside each job's network namespace)"
-			if !c.Network.FirewallEnabled() {
-				fw = "OFF: jobs can reach your LAN, this host and cloud metadata"
-			}
-			fmt.Fprintf(a.out, "firewall: %s\n", fw)
-			cs, err := a.docker.ListManaged(ctx)
-			if err != nil {
-				return err
-			}
-			own := owner(a.configPath)
-			tw := tabwriter.NewWriter(a.out, 0, 4, 2, ' ', 0)
-			n := 0
-			for _, ct := range cs {
-				if ct.Labels[docker.LabelOwner] != own || ct.Labels[docker.LabelRole] != "job" {
-					continue
-				}
-				if n == 0 {
-					fmt.Fprintln(tw, "CONTAINER\tRUNNER\tSCOPE\tRUNNER ID\tSTATUS")
-				}
-				n++
-				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", ct.Name, ct.Labels[docker.LabelRunner], ct.Labels[docker.LabelScope], ct.Labels[docker.LabelRunnerID], ct.Status)
-			}
-			if n == 0 {
-				fmt.Fprintln(a.out, "no runner containers running")
-				return nil
-			}
-			return tw.Flush()
 		},
 	}
 }

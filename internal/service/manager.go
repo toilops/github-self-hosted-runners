@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -370,42 +369,6 @@ func (m *Manager) State(ctx context.Context) (State, error) {
 	st.PID, _ = strconv.Atoi(props["MainPID"])
 	st.Detail = props["ActiveState"] + " (" + props["SubState"] + ")"
 	return st, nil
-}
-
-// Logs shows the service's output: the journal on Linux, the log file on
-// macOS. lines is how many recent lines; follow keeps printing new ones.
-func (m *Manager) Logs(ctx context.Context, out, errOut io.Writer, lines int, follow bool) error {
-	if err := m.mustBeInstalled(); err != nil {
-		return err
-	}
-	var name string
-	var args []string
-	if m.Spec.Kind == KindLaunchd {
-		name = "tail"
-		args = []string{"-n", strconv.Itoa(lines)}
-		if follow {
-			args = append(args, "-F")
-		}
-		args = append(args, m.Spec.LogFile())
-		if _, err := os.Stat(m.Spec.LogFile()); errors.Is(err, os.ErrNotExist) && !follow {
-			fmt.Fprintf(errOut, "no log yet at %s\n", m.Spec.LogFile())
-			return nil
-		}
-	} else {
-		name = "journalctl"
-		if m.Spec.Kind == KindSystemdUser {
-			args = append(args, "--user")
-		}
-		args = append(args, "--unit", m.Spec.Unit(), "--lines", strconv.Itoa(lines), "--no-pager")
-		if follow {
-			args = append(args, "--follow")
-		}
-	}
-	err := m.Cmd.Attach(ctx, out, errOut, name, args...)
-	if ctx.Err() != nil {
-		return nil // Ctrl-C while following
-	}
-	return err
 }
 
 // writeFile replaces path atomically.

@@ -47,7 +47,8 @@ allow public repositories ([why](../guides/configuration.md#public-repositories)
    runs-on: [self-hosted, app]
    ```
 
-   Ctrl-C cancels running jobs gracefully and removes the registrations.
+   Ctrl-C lets running jobs finish, removes the registrations and exits.
+   Press it again to cancel the jobs instead.
    Only one `ghsr up` runs per config file.
 
 4. **Run it in the background** once it works, so it keeps going without
@@ -58,6 +59,8 @@ allow public repositories ([why](../guides/configuration.md#public-repositories)
    ghsr logs -f
    ```
 
+To serve another repository or organization later, use
+[`ghsr runner add`](../guides/configuration.md#adding-and-removing-pools).
 
 ## Next
 

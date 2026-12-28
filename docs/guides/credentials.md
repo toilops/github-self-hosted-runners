@@ -61,7 +61,7 @@ import` says so and leaves your file alone. Keep a `chmod 600` file there.
 
 ```sh
 sudo ghsr secret import /root/github_credential --remove-source
-sudo ghsr service install         # adds LoadCredentialEncrypted= and restarts (waits for running jobs; --force to cancel them)
+sudo ghsr service install         # adds LoadCredentialEncrypted= and restarts (--drain lets running jobs finish first)
 sudo ghsr doctor                  # "credential ... key from systemd-creds:ghsr-app-key"
 ```
 
@@ -82,7 +82,7 @@ deleting the old one.
 
 ```sh
 ghsr secret import ~/.config/ghsr/app.pem --remove-source
-ghsr service restart
+ghsr service restart --drain
 ```
 
 Notes:

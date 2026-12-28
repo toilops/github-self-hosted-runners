@@ -17,11 +17,6 @@ import (
 // at the same path leaves the old process running and the unit unchanged,
 // so this record is the only sign that a service needs a restart.
 
-// rootStateDir holds root's lock files. Tests replace it.
-var rootStateDir = "/run/ghsr"
-
-func userStateDir(home string) string { return filepath.Join(home, ".local", "state", "ghsr") }
-
 // versionPath is the version record that goes with a lock file.
 func versionPath(lock string) string { return strings.TrimSuffix(lock, ".lock") + ".version" }
 

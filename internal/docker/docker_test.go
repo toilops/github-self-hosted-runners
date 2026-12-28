@@ -147,3 +147,23 @@ func TestInspectNetworkRefusesUnsafe(t *testing.T) {
 		})
 	}
 }
+
+func TestLongLineDoesntHideTheRest(t *testing.T) {
+	d := fakeDocker(t, `case "$1" in
+start|logs) echo first; head -c 2000000 /dev/zero | tr '\0' x; echo; echo last ;;
+esac`)
+	var lines []string
+	if err := d.Logs(context.Background(), "c", func(l string) { lines = append(lines, l) }); err != nil {
+		t.Fatal(err)
+	}
+	if len(lines) != 3 || lines[0] != "first" || !strings.HasPrefix(lines[1], "xxx") || lines[2] != "last" {
+		t.Errorf("logs: %d lines", len(lines))
+	}
+	var out strings.Builder
+	if _, err := d.Run(context.Background(), RunSpec{Name: "c", Image: "i", Network: "n"}, &out); err != nil {
+		t.Fatal(err)
+	}
+	if got := out.String(); len(got) < 2000000 || !strings.HasPrefix(got, "first\n") || !strings.HasSuffix(got, "\nlast\n") {
+		t.Errorf("run: %d bytes", len(got))
+	}
+}

@@ -180,7 +180,7 @@ func (a *app) guidedInit(parent context.Context, o guidedOpts) error {
 		return usageError{errors.New("--timeout must be positive")}
 	}
 	if _, err := os.Stat(a.configPath); err == nil && !o.force {
-		return fmt.Errorf("%s already exists; pass --force to replace it, or -c to write another file", a.configPath)
+		return fmt.Errorf("%s already exists; to add a runner pool to it use ghsr runner add. Pass --force to replace it, or -c to write another file", a.configPath)
 	}
 	store, err := a.pickKeyStore(parent, o.keyStore)
 	if err != nil {
